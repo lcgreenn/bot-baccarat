@@ -21,7 +21,10 @@ historico = []
 wins = 0
 losses = 0
 total = 0
-ultimo_relatorio = 0
+
+# Relatório a cada 1 hora
+ultimo_relatorio = time.time()
+INTERVALO_RELATORIO = 3600
 
 offset = None
 rodando = True
@@ -123,6 +126,7 @@ def pegar_dados():
 
 # ------------------------
 # ANÁLISE ORIGINAL
+# NÃO ALTERADA
 # ------------------------
 
 def analisar(h):
@@ -334,13 +338,14 @@ while True:
             enviar_entrada(entrada, score)
 
     # ------------------------
-    # RELATÓRIO
+    # RELATÓRIO A CADA 1 HORA
     # ------------------------
 
-    if total > 0 and total % 10 == 0:
-        if total != ultimo_relatorio:
+    agora = time.time()
 
-            enviar_relatorio()
-            ultimo_relatorio = total
+    if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
+
+        enviar_relatorio()
+        ultimo_relatorio = agora
 
     time.sleep(1)
