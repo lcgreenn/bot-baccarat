@@ -1,55 +1,70 @@
+
+import os
 import requests
 import time
 
-TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPX"
+TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPXs"
 CHAT_ID = "@lcgreenbaccarat"
+
+if not TOKEN:
+    raise RuntimeError("Variável TELEGRAM_TOKEN não configurada!")
 
 URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
 
 entrada_ativa = None
-ultimo_game = None
+gale = 0
+MAX_GALE = 1
 
+ultimo_game = None
 historico = []
 
 wins = 0
 losses = 0
 total = 0
-
 ultimo_relatorio = 0
 
-# 🔥 CONTROLE TELEGRAM
 offset = None
 rodando = True
 
-# 🔥 ESTABILIDADE
 ultimo_update = time.time()
 TEMPO_LIMITE = 120
-ja_resetou = False
+aviso_sincronizacao = False
 
+
+# ------------------------
+# TELEGRAM
 # ------------------------
 
 def enviar(msg):
     try:
         requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={"chat_id": CHAT_ID, "text": msg}
+            data={"chat_id": CHAT_ID, "text": msg},
+            timeout=10
         )
-    except:
-        pass
+    except requests.RequestException as e:
+        print("Erro ao enviar Telegram:", e)
 
-# ------------------------
 
 def verificar_comandos():
     global offset, rodando
 
     try:
-        url = f"https://api.telegram.org/bot{TOKEN}/getUpdates"
-        if offset:
-            url += f"?offset={offset}"
+        params = {}
 
-        r = requests.get(url, timeout=10).json()
+        if offset is not None:
+            params["offset"] = offset
 
-        for update in r["result"]:
+        r = requests.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params=params,
+            timeout=10
+        )
+
+        r.raise_for_status()
+        dados = r.json()
+
+        for update in dados.get("result", []):
             offset = update["update_id"] + 1
 
             if "message" in update:
@@ -70,15 +85,22 @@ def verificar_comandos():
 🏆 Wins: {wins}
 ❌ Losses: {losses}
 📈 Winrate: {placar():.2f}%
+🎯 Gale ativo: {gale}
 """)
-    except:
-        pass
 
+    except requests.RequestException as e:
+        print("Erro ao verificar comandos:", e)
+
+
+# ------------------------
+# API BACCARAT
 # ------------------------
 
 def pegar_dados():
     try:
         r = requests.get(URL, timeout=10)
+        r.raise_for_status()
+
         data = r.json()
 
         game_id = data["data"]["id"]
@@ -86,14 +108,21 @@ def pegar_dados():
 
         if outcome == "Banker":
             return game_id, "B"
+
         elif outcome == "Player":
             return game_id, "P"
+
         elif outcome == "Tie":
             return game_id, "T"
 
-    except:
-        return None, None
+    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
+        print("Erro ao buscar resultado:", e)
 
+    return None, None
+
+
+# ------------------------
+# ANÁLISE ORIGINAL
 # ------------------------
 
 def analisar(h):
@@ -122,18 +151,21 @@ def analisar(h):
         score += 2
         entrada = "P"
 
-    if ult[-4:] == ["B","B","B","B"]:
+    if ult[-4:] == ["B", "B", "B", "B"]:
         score += 2
         entrada = "P"
 
-    elif ult[-4:] == ["P","P","P","P"]:
+    elif ult[-4:] == ["P", "P", "P", "P"]:
         score += 2
         entrada = "B"
 
     if len(ult) >= 3 and ult[-1] == ult[-2]:
         score += 1
 
-    alternancias = sum(1 for i in range(len(ult)-1) if ult[i] != ult[i+1])
+    alternancias = sum(
+        1 for i in range(len(ult) - 1)
+        if ult[i] != ult[i + 1]
+    )
 
     if alternancias >= 6:
         return None, 0
@@ -146,6 +178,9 @@ def analisar(h):
 
     return entrada, score
 
+
+# ------------------------
+# ENTRADAS
 # ------------------------
 
 def enviar_entrada(entrada, score):
@@ -156,10 +191,14 @@ def enviar_entrada(entrada, score):
 📊 Score: {score}/10
 """)
 
+
+# ------------------------
+# ESTATÍSTICAS
 # ------------------------
 
 def atualizar_stats(win):
     global wins, losses, total
+
     total += 1
 
     if win:
@@ -167,14 +206,36 @@ def atualizar_stats(win):
     else:
         losses += 1
 
+
 def placar():
     if total == 0:
         return 0
+
     return (wins / total) * 100
 
+
+def enviar_relatorio():
+    enviar(f"""
+📊 RELATÓRIO
+
+🏆 Wins: {wins}
+❌ Losses: {losses}
+📈 Winrate: {placar():.2f}%
+""")
+
+
+# ------------------------
+# INICIALIZAÇÃO
 # ------------------------
 
-enviar("🚀 BOT INICIADO (TIE FIXADO)")
+enviar("🚀 BOT BACCARAT INICIADO - GALE 1 ATIVADO")
+
+print("Bot Baccarat iniciado!")
+
+
+# ------------------------
+# LOOP PRINCIPAL
+# ------------------------
 
 while True:
 
@@ -186,14 +247,14 @@ while True:
 
     agora = time.time()
 
-    if agora - ultimo_update > TEMPO_LIMITE:
-        if not ja_resetou:
-            enviar("♻️ RE-SINCRONIZANDO...")
-            entrada_ativa = None
-            ja_resetou = True
+    # AVISO DE SINCRONIZAÇÃO
+    # Não apaga entrada e não interrompe as consultas.
 
-        time.sleep(1)
-        continue
+    if agora - ultimo_update > TEMPO_LIMITE:
+
+        if not aviso_sincronizacao:
+            enviar("⚠️ Sem novo resultado há mais de 120 segundos. Tentando sincronizar...")
+            aviso_sincronizacao = True
 
     game_id, resultado = pegar_dados()
 
@@ -207,45 +268,60 @@ while True:
 
     ultimo_game = game_id
     ultimo_update = time.time()
-    ja_resetou = False
+    aviso_sincronizacao = False
 
     print("RESULTADO:", resultado)
 
-    # 🔥 SALVA SE HAVIA ENTRADA ANTES DO RESULTADO
-    tinha_entrada = entrada_ativa is not None
+    # TIE NÃO CONSOME GALE
 
-    # =========================
-    # 🔥 TIE CORRETO (SEM BUG)
-    # =========================
     if resultado == "T":
 
-        if tinha_entrada:
-            enviar("⚖️ TIE")
-            enviar("⚪️ ENTRADA CANCELADA (TIE)")
-            entrada_ativa = None
+        if entrada_ativa is not None:
+            enviar("⚖️ TIE - GALE NÃO CONSUMIDO")
 
+        time.sleep(1)
         continue
 
     historico.append(resultado)
 
-    # =========================
-    # RESULTADO NORMAL
-    # =========================
+    # ------------------------
+    # RESULTADO DA ENTRADA
+    # ------------------------
 
-    if tinha_entrada:
+    if entrada_ativa is not None:
 
         if resultado == entrada_ativa:
+
             atualizar_stats(True)
-            enviar("✅ WIN")
+
+            if gale == 0:
+                enviar("✅ WIN")
+            else:
+                enviar("✅ WIN NO GALE 1")
+
+            entrada_ativa = None
+            gale = 0
+
         else:
-            atualizar_stats(False)
-            enviar("❌ LOSS")
 
-        entrada_ativa = None
+            if gale < MAX_GALE:
 
-    # =========================
+                gale += 1
+
+                enviar("⚠️ GALE 1")
+
+            else:
+
+                atualizar_stats(False)
+
+                enviar("❌ LOSS")
+
+                entrada_ativa = None
+                gale = 0
+
+    # ------------------------
     # NOVA ENTRADA
-    # =========================
+    # ------------------------
 
     if entrada_ativa is None:
 
@@ -253,22 +329,18 @@ while True:
 
         if entrada:
             entrada_ativa = entrada
+            gale = 0
+
             enviar_entrada(entrada, score)
 
-    # =========================
+    # ------------------------
     # RELATÓRIO
-    # =========================
+    # ------------------------
 
-    if total > 0 and total % 10 == 0 and total != ultimo_relatorio:
+    if total > 0 and total % 10 == 0:
+        if total != ultimo_relatorio:
 
-        enviar(f"""
-📊 RELATÓRIO
-
-🏆 Wins: {wins}
-❌ Losses: {losses}
-📈 Winrate: {placar():.2f}%
-""")
-
-        ultimo_relatorio = total
+            enviar_relatorio()
+            ultimo_relatorio = total
 
     time.sleep(1)
