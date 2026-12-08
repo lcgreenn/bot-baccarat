@@ -1,7 +1,7 @@
 import requests
 import time
 
-TOKEN = "8781756079:AAF39To2Wh_v8IM1koM14nLQHDK-WTIyPJI"
+TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPX"
 CHAT_ID = "@lcgreenbaccarat"
 
 URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
