@@ -1,13 +1,12 @@
 
-import os
 import requests
 import time
 
 TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPXs"
 CHAT_ID = "@lcgreenbaccarat"
 
-if not TOKEN:
-    raise RuntimeError("Variável TELEGRAM_TOKEN não configurada!")
+if not TOKEN or TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
+    raise RuntimeError("Configure seu novo TOKEN do Telegram!")
 
 URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
 
@@ -15,12 +14,17 @@ entrada_ativa = None
 gale = 0
 MAX_GALE = 1
 
+# Guarda o score da entrada inicial para comparar após o LOSS
+score_entrada = 0
+
 ultimo_game = None
 historico = []
 
+# Estatísticas
 wins = 0
 losses = 0
 total = 0
+reds = 0
 
 # Relatório a cada 1 hora
 ultimo_relatorio = time.time()
@@ -40,11 +44,13 @@ aviso_sincronizacao = False
 
 def enviar(msg):
     try:
-        requests.post(
+        r = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
             data={"chat_id": CHAT_ID, "text": msg},
             timeout=10
         )
+        r.raise_for_status()
+
     except requests.RequestException as e:
         print("Erro ao enviar Telegram:", e)
 
@@ -87,7 +93,11 @@ def verificar_comandos():
 
 🏆 Wins: {wins}
 ❌ Losses: {losses}
-📈 Winrate: {placar():.2f}%
+🔴 Reds acumulados: {reds}
+
+📈 Aproveitamento ponderado: {placar():.2f}%
+🎯 Winrate das operações: {winrate_operacoes():.2f}%
+
 🎯 Gale ativo: {gale}
 """)
 
@@ -188,10 +198,12 @@ def analisar(h):
 # ------------------------
 
 def enviar_entrada(entrada, score):
+    lado = "BANKER" if entrada == "B" else "PLAYER"
+
     enviar(f"""
 🚨 ENTRADA
 
-🎯 {entrada}
+🎯 {lado}
 📊 Score: {score}/10
 """)
 
@@ -200,8 +212,8 @@ def enviar_entrada(entrada, score):
 # ESTATÍSTICAS
 # ------------------------
 
-def atualizar_stats(win):
-    global wins, losses, total
+def atualizar_stats(win, reds_perdidos=0):
+    global wins, losses, total, reds
 
     total += 1
 
@@ -209,9 +221,26 @@ def atualizar_stats(win):
         wins += 1
     else:
         losses += 1
+        reds += reds_perdidos
 
+
+# Aproveitamento ponderado:
+# Uma operação ganha vale 1 acerto.
+# Uma operação perdida sem Gale vale 1 red.
+# Uma operação perdida após Gale vale 3 reds.
 
 def placar():
+    denominador = wins + reds
+
+    if denominador == 0:
+        return 0
+
+    return (wins / denominador) * 100
+
+
+# Winrate tradicional: operações ganhas / operações concluídas.
+
+def winrate_operacoes():
     if total == 0:
         return 0
 
@@ -224,15 +253,54 @@ def enviar_relatorio():
 
 🏆 Wins: {wins}
 ❌ Losses: {losses}
-📈 Winrate: {placar():.2f}%
+🔴 Reds acumulados: {reds}
+
+📈 Aproveitamento ponderado: {placar():.2f}%
+🎯 Winrate das operações: {winrate_operacoes():.2f}%
+
+📋 Operações concluídas: {total}
 """)
+
+
+# ------------------------
+# FINALIZAR OPERAÇÃO
+# ------------------------
+
+def finalizar_loss(quantidade_reds):
+    global entrada_ativa, gale, score_entrada
+
+    atualizar_stats(False, quantidade_reds)
+
+    if quantidade_reds == 3:
+        enviar("❌ LOSS NO GALE 1\n🔴 Contabilizado: 3 REDS")
+    else:
+        enviar("❌ LOSS\n🔴 Contabilizado: 1 RED")
+
+    entrada_ativa = None
+    gale = 0
+    score_entrada = 0
+
+
+def finalizar_win():
+    global entrada_ativa, gale, score_entrada
+
+    atualizar_stats(True)
+
+    if gale == 0:
+        enviar("✅ WIN NA ENTRADA INICIAL")
+    else:
+        enviar("✅ WIN NO GALE 1")
+
+    entrada_ativa = None
+    gale = 0
+    score_entrada = 0
 
 
 # ------------------------
 # INICIALIZAÇÃO
 # ------------------------
 
-enviar("🚀 BOT BACCARAT INICIADO - GALE 1 ATIVADO")
+enviar("🚀 BOT BACCARAT INICIADO - GALE CONDICIONADO")
 
 print("Bot Baccarat iniciado!")
 
@@ -252,12 +320,14 @@ while True:
     agora = time.time()
 
     # AVISO DE SINCRONIZAÇÃO
-    # Não apaga entrada e não interrompe as consultas.
 
     if agora - ultimo_update > TEMPO_LIMITE:
 
         if not aviso_sincronizacao:
-            enviar("⚠️ Sem novo resultado há mais de 120 segundos. Tentando sincronizar...")
+            enviar(
+                "⚠️ Sem novo resultado há mais de 120 segundos. "
+                "Tentando sincronizar..."
+            )
             aviso_sincronizacao = True
 
     game_id, resultado = pegar_dados()
@@ -288,52 +358,93 @@ while True:
 
     historico.append(resultado)
 
+    # Evita emitir uma nova entrada no mesmo resultado
+    # em que uma operação acabou de ser encerrada por LOSS.
+
+    pode_nova_entrada = True
+
     # ------------------------
     # RESULTADO DA ENTRADA
     # ------------------------
 
     if entrada_ativa is not None:
 
+        # WIN na entrada inicial ou no Gale
+
         if resultado == entrada_ativa:
 
-            atualizar_stats(True)
-
-            if gale == 0:
-                enviar("✅ WIN")
-            else:
-                enviar("✅ WIN NO GALE 1")
-
-            entrada_ativa = None
-            gale = 0
+            finalizar_win()
 
         else:
 
-            if gale < MAX_GALE:
+            # PRIMEIRO LOSS: avaliar se o Gale faz sentido
 
-                gale += 1
+            if gale == 0:
 
-                enviar("⚠️ GALE 1")
+                nova_entrada, novo_score = analisar(historico)
+
+                print(
+                    "REANÁLISE PARA GALE:",
+                    nova_entrada,
+                    novo_score
+                )
+
+                # Gale só se o lado continuar igual
+                # e o score aumentar em relação ao inicial.
+
+                if (
+                    nova_entrada == entrada_ativa
+                    and novo_score > score_entrada
+                ):
+
+                    gale = 1
+
+                    enviar(f"""
+⚠️ GALE 1 LIBERADO
+
+🎯 Lado: {"BANKER" if entrada_ativa == "B" else "PLAYER"}
+
+📊 Score inicial: {score_entrada}
+📈 Novo score: {novo_score}
+
+✅ Mesmo lado
+✅ Score aumentou
+""")
+
+                else:
+
+                    enviar(f"""
+🚫 GALE RECUSADO
+
+📊 Score inicial: {score_entrada}
+📉 Novo score: {novo_score}
+
+O Gale não atende aos critérios.
+""")
+
+                    finalizar_loss(1)
+                    pode_nova_entrada = False
+
+            # LOSS NO GALE 1
 
             else:
 
-                atualizar_stats(False)
-
-                enviar("❌ LOSS")
-
-                entrada_ativa = None
-                gale = 0
+                finalizar_loss(3)
+                pode_nova_entrada = False
 
     # ------------------------
     # NOVA ENTRADA
     # ------------------------
 
-    if entrada_ativa is None:
+    if entrada_ativa is None and pode_nova_entrada:
 
         entrada, score = analisar(historico)
 
         if entrada:
+
             entrada_ativa = entrada
             gale = 0
+            score_entrada = score
 
             enviar_entrada(entrada, score)
 
