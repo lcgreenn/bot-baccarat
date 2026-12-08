@@ -13,20 +13,18 @@ URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/la
 entrada_ativa = None
 gale = 0
 MAX_GALE = 1
-
-# Guarda o score da entrada inicial para comparar após o LOSS
 score_entrada = 0
 
 ultimo_game = None
 historico = []
 
-# Estatísticas
+# ESTATISTICAS
 wins = 0
 losses = 0
 total = 0
 reds = 0
 
-# Relatório a cada 1 hora
+# RELATORIO A CADA 1 HORA
 ultimo_relatorio = time.time()
 INTERVALO_RELATORIO = 3600
 
@@ -135,8 +133,8 @@ def pegar_dados():
 
 
 # ------------------------
-# ANÁLISE ORIGINAL
-# NÃO ALTERADA
+# ANALISE ORIGINAL
+# NAO ALTERADA
 # ------------------------
 
 def analisar(h):
@@ -198,18 +196,16 @@ def analisar(h):
 # ------------------------
 
 def enviar_entrada(entrada, score):
-    lado = "BANKER" if entrada == "B" else "PLAYER"
-
     enviar(f"""
 🚨 ENTRADA
 
-🎯 {lado}
+🎯 {entrada}
 📊 Score: {score}/10
 """)
 
 
 # ------------------------
-# ESTATÍSTICAS
+# ESTATISTICAS
 # ------------------------
 
 def atualizar_stats(win, reds_perdidos=0):
@@ -224,11 +220,6 @@ def atualizar_stats(win, reds_perdidos=0):
         reds += reds_perdidos
 
 
-# Aproveitamento ponderado:
-# Uma operação ganha vale 1 acerto.
-# Uma operação perdida sem Gale vale 1 red.
-# Uma operação perdida após Gale vale 3 reds.
-
 def placar():
     denominador = wins + reds
 
@@ -237,8 +228,6 @@ def placar():
 
     return (wins / denominador) * 100
 
-
-# Winrate tradicional: operações ganhas / operações concluídas.
 
 def winrate_operacoes():
     if total == 0:
@@ -263,7 +252,7 @@ def enviar_relatorio():
 
 
 # ------------------------
-# FINALIZAR OPERAÇÃO
+# FINALIZAR OPERACAO
 # ------------------------
 
 def finalizar_loss(quantidade_reds):
@@ -271,10 +260,7 @@ def finalizar_loss(quantidade_reds):
 
     atualizar_stats(False, quantidade_reds)
 
-    if quantidade_reds == 3:
-        enviar("❌ LOSS NO GALE 1\n🔴 Contabilizado: 3 REDS")
-    else:
-        enviar("❌ LOSS\n🔴 Contabilizado: 1 RED")
+    enviar("❌ LOSS")
 
     entrada_ativa = None
     gale = 0
@@ -287,7 +273,7 @@ def finalizar_win():
     atualizar_stats(True)
 
     if gale == 0:
-        enviar("✅ WIN NA ENTRADA INICIAL")
+        enviar("✅ WIN")
     else:
         enviar("✅ WIN NO GALE 1")
 
@@ -297,7 +283,7 @@ def finalizar_win():
 
 
 # ------------------------
-# INICIALIZAÇÃO
+# INICIALIZACAO
 # ------------------------
 
 enviar("🚀 BOT BACCARAT INICIADO - GALE CONDICIONADO")
@@ -319,7 +305,7 @@ while True:
 
     agora = time.time()
 
-    # AVISO DE SINCRONIZAÇÃO
+    # AVISO DE SINCRONIZACAO
 
     if agora - ultimo_update > TEMPO_LIMITE:
 
@@ -346,7 +332,7 @@ while True:
 
     print("RESULTADO:", resultado)
 
-    # TIE NÃO CONSOME GALE
+    # TIE NAO CONSOME GALE
 
     if resultado == "T":
 
@@ -358,9 +344,6 @@ while True:
 
     historico.append(resultado)
 
-    # Evita emitir uma nova entrada no mesmo resultado
-    # em que uma operação acabou de ser encerrada por LOSS.
-
     pode_nova_entrada = True
 
     # ------------------------
@@ -369,7 +352,7 @@ while True:
 
     if entrada_ativa is not None:
 
-        # WIN na entrada inicial ou no Gale
+        # WIN NA ENTRADA OU NO GALE
 
         if resultado == entrada_ativa:
 
@@ -377,20 +360,20 @@ while True:
 
         else:
 
-            # PRIMEIRO LOSS: avaliar se o Gale faz sentido
+            # PRIMEIRO LOSS: REANALISAR PARA DECIDIR O GALE
 
             if gale == 0:
 
                 nova_entrada, novo_score = analisar(historico)
 
                 print(
-                    "REANÁLISE PARA GALE:",
+                    "REANALISE PARA GALE:",
                     nova_entrada,
                     novo_score
                 )
 
-                # Gale só se o lado continuar igual
-                # e o score aumentar em relação ao inicial.
+                # SO LIBERA GALE SE O LADO FOR IGUAL
+                # E O SCORE FOR MAIOR QUE O SCORE INICIAL
 
                 if (
                     nova_entrada == entrada_ativa
@@ -398,29 +381,9 @@ while True:
                 ):
 
                     gale = 1
-
-                    enviar(f"""
-⚠️ GALE 1 LIBERADO
-
-🎯 Lado: {"BANKER" if entrada_ativa == "B" else "PLAYER"}
-
-📊 Score inicial: {score_entrada}
-📈 Novo score: {novo_score}
-
-✅ Mesmo lado
-✅ Score aumentou
-""")
+                    enviar("⚠️ GALE 1")
 
                 else:
-
-                    enviar(f"""
-🚫 GALE RECUSADO
-
-📊 Score inicial: {score_entrada}
-📉 Novo score: {novo_score}
-
-O Gale não atende aos critérios.
-""")
 
                     finalizar_loss(1)
                     pode_nova_entrada = False
@@ -449,7 +412,7 @@ O Gale não atende aos critérios.
             enviar_entrada(entrada, score)
 
     # ------------------------
-    # RELATÓRIO A CADA 1 HORA
+    # RELATORIO A CADA 1 HORA
     # ------------------------
 
     agora = time.time()
