@@ -6,14 +6,15 @@ import time
 TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPXs"
 CHAT_ID = "@lcgreenbaccarat"
 
-if not TOKEN:
-    raise RuntimeError("Variável TELEGRAM_TOKEN não configurada!")
+if not TOKEN or TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
+    raise RuntimeError("Configure o token do Telegram!")
 
 URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
 
 entrada_ativa = None
 gale = 0
 MAX_GALE = 1
+score_entrada = 0
 
 ultimo_game = None
 historico = []
@@ -22,7 +23,6 @@ wins = 0
 losses = 0
 total = 0
 
-# Relatório a cada 1 hora
 ultimo_relatorio = time.time()
 INTERVALO_RELATORIO = 3600
 
@@ -188,10 +188,12 @@ def analisar(h):
 # ------------------------
 
 def enviar_entrada(entrada, score):
+    lado = "BANKER 🔴" if entrada == "B" else "PLAYER 🔵"
+
     enviar(f"""
 🚨 ENTRADA
 
-🎯 {entrada}
+🎯 {lado}
 📊 Score: {score}/10
 """)
 
@@ -232,7 +234,11 @@ def enviar_relatorio():
 # INICIALIZAÇÃO
 # ------------------------
 
-enviar("🚀 BOT BACCARAT INICIADO - GALE 1 ATIVADO")
+enviar(
+    "🚀 BOT BACCARAT INICIADO\n"
+    "🛡 GALE 1 CONDICIONADO\n"
+    "📊 RELATÓRIOS DE HORA EM HORA"
+)
 
 print("Bot Baccarat iniciado!")
 
@@ -251,13 +257,21 @@ while True:
 
     agora = time.time()
 
+    # RELATÓRIO A CADA 1 HORA
+
+    if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
+        enviar_relatorio()
+        ultimo_relatorio = agora
+
     # AVISO DE SINCRONIZAÇÃO
-    # Não apaga entrada e não interrompe as consultas.
 
     if agora - ultimo_update > TEMPO_LIMITE:
 
         if not aviso_sincronizacao:
-            enviar("⚠️ Sem novo resultado há mais de 120 segundos. Tentando sincronizar...")
+            enviar(
+                "⚠️ Sem novo resultado há mais de 120 segundos. "
+                "Tentando sincronizar..."
+            )
             aviso_sincronizacao = True
 
     game_id, resultado = pegar_dados()
@@ -305,23 +319,55 @@ while True:
 
             entrada_ativa = None
             gale = 0
+            score_entrada = 0
 
         else:
 
             if gale < MAX_GALE:
 
-                gale += 1
+                novo_sinal, novo_score = analisar(historico)
 
-                enviar("⚠️ GALE 1")
+                # GALE SOMENTE SE O SCORE AUMENTAR
+                # E O LADO CONTINUAR O MESMO
+
+                if (
+                    novo_sinal == entrada_ativa
+                    and novo_score > score_entrada
+                ):
+
+                    gale = 1
+
+                    enviar(
+                        "⚠️ GALE 1 AUTORIZADO\n\n"
+                        f"🎯 {novo_sinal}\n"
+                        f"📊 Score anterior: {score_entrada}\n"
+                        f"📈 Novo score: {novo_score}"
+                    )
+
+                else:
+
+                    atualizar_stats(False)
+
+                    enviar(
+                        "🚫 GALE 1 RECUSADO\n\n"
+                        f"📊 Score anterior: {score_entrada}\n"
+                        f"📊 Novo score: {novo_score}\n"
+                        "❌ OPERAÇÃO ENCERRADA COMO LOSS"
+                    )
+
+                    entrada_ativa = None
+                    gale = 0
+                    score_entrada = 0
 
             else:
 
                 atualizar_stats(False)
 
-                enviar("❌ LOSS")
+                enviar("❌ LOSS - GALE 1 NÃO ACERTOU")
 
                 entrada_ativa = None
                 gale = 0
+                score_entrada = 0
 
     # ------------------------
     # NOVA ENTRADA
@@ -332,20 +378,11 @@ while True:
         entrada, score = analisar(historico)
 
         if entrada:
+
             entrada_ativa = entrada
             gale = 0
+            score_entrada = score
 
             enviar_entrada(entrada, score)
-
-    # ------------------------
-    # RELATÓRIO A CADA 1 HORA
-    # ------------------------
-
-    agora = time.time()
-
-    if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
-
-        enviar_relatorio()
-        ultimo_relatorio = agora
 
     time.sleep(1)
