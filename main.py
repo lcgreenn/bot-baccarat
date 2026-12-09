@@ -1,9 +1,7 @@
-
-import os
-import time
-import sqlite3
 import requests
-from collections import Counter
+import time
+import json
+import os
 
 # ============================================================
 # CONFIGURACOES
@@ -12,93 +10,144 @@ from collections import Counter
 TOKEN = "8781756079:AAELAz8CHNfZlRAWGnGW-aY0esDivBVxPXs"
 CHAT_ID = "@lcgreenbaccarat"
 
-URL = (
-    "https://api-cs.casino.org/svc-evolution-game-events/"
-    "api/speedbaccarata/latest"
-)
+URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
 
 MAX_GALE = 1
-SCORE_MINIMO = 6
-MINIMO_HISTORICO = 40
-
-INTERVALO_RELATORIO = 3600
 TEMPO_LIMITE = 120
-INTERVALO_CONSULTA = 1
+INTERVALO_RELATORIO = 3600
+ARQUIVO_ESTADO = "estado_bot_baccarat.json"
 
-DB_PATH = "baccarat_history.db"
-
-if not TOKEN or TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
-    raise RuntimeError("Configure seu novo TOKEN do Telegram!")
-
-# ============================================================
-# BANCO DE DADOS
-# ============================================================
-
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.execute("""
-CREATE TABLE IF NOT EXISTS resultados (
-    game_id TEXT PRIMARY KEY,
-    resultado TEXT NOT NULL,
-    horario REAL NOT NULL
-)
-""")
-db.commit()
-
-
-def carregar_historico():
-    rows = db.execute(
-        "SELECT resultado FROM resultados ORDER BY rowid"
-    ).fetchall()
-
-    return [r[0] for r in rows if r[0] in ("B", "P")]
-
-
-def carregar_ultimo_game():
-    row = db.execute(
-        "SELECT game_id FROM resultados ORDER BY rowid DESC LIMIT 1"
-    ).fetchone()
-
-    return row[0] if row else None
-
-
-def salvar_resultado(game_id, resultado):
-    try:
-        db.execute(
-            """
-            INSERT INTO resultados (game_id, resultado, horario)
-            VALUES (?, ?, ?)
-            """,
-            (str(game_id), resultado, time.time())
-        )
-        db.commit()
-        return True
-
-    except sqlite3.IntegrityError:
-        return False
-
-
-historico = carregar_historico()
-ultimo_game = carregar_ultimo_game()
+TIMEOUT_API = 10
+TIMEOUT_TELEGRAM = 10
 
 # ============================================================
-# ESTADO DO BOT
+# VALIDACAO
+# ============================================================
+
+if TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
+    raise RuntimeError("Configure o token novo do Telegram.")
+
+HTTP = requests.Session()
+
+# ============================================================
+# ESTADO
 # ============================================================
 
 entrada_ativa = None
-gale = 0
 score_entrada = 0
+gale = 0
+
+ultimo_game = None
+historico = []
 
 wins = 0
 losses = 0
 total = 0
 reds = 0
+empates = 0
+
+wins_hora = 0
+losses_hora = 0
+total_hora = 0
+reds_hora = 0
+empates_hora = 0
 
 ultimo_relatorio = time.time()
-ultimo_update = time.time()
-aviso_sincronizacao = False
 
 offset = None
 rodando = True
+
+ultimo_update = time.time()
+ja_resetou = False
+
+# ============================================================
+# PERSISTENCIA
+# ============================================================
+
+def salvar_estado():
+    dados = {
+        "entrada_ativa": entrada_ativa,
+        "score_entrada": score_entrada,
+        "gale": gale,
+        "ultimo_game": ultimo_game,
+        "historico": historico[-250:],
+        "wins": wins,
+        "losses": losses,
+        "total": total,
+        "reds": reds,
+        "empates": empates,
+        "wins_hora": wins_hora,
+        "losses_hora": losses_hora,
+        "total_hora": total_hora,
+        "reds_hora": reds_hora,
+        "empates_hora": empates_hora,
+        "ultimo_relatorio": ultimo_relatorio,
+        "offset": offset,
+        "rodando": rodando,
+        "ultimo_update": ultimo_update
+    }
+
+    try:
+        temporario = ARQUIVO_ESTADO + ".tmp"
+
+        with open(temporario, "w", encoding="utf-8") as f:
+            json.dump(dados, f, ensure_ascii=False, indent=2)
+
+        os.replace(temporario, ARQUIVO_ESTADO)
+
+    except Exception as erro:
+        print("Erro ao salvar estado:", erro)
+
+
+def carregar_estado():
+    global entrada_ativa, score_entrada, gale
+    global ultimo_game, historico
+    global wins, losses, total, reds, empates
+    global wins_hora, losses_hora, total_hora
+    global reds_hora, empates_hora
+    global ultimo_relatorio, offset, rodando, ultimo_update
+
+    if not os.path.exists(ARQUIVO_ESTADO):
+        return
+
+    try:
+        with open(ARQUIVO_ESTADO, "r", encoding="utf-8") as f:
+            d = json.load(f)
+
+        entrada_ativa = d.get("entrada_ativa")
+        score_entrada = d.get("score_entrada", 0)
+        gale = d.get("gale", 0)
+
+        ultimo_game = d.get("ultimo_game")
+        historico = d.get("historico", [])
+
+        wins = d.get("wins", 0)
+        losses = d.get("losses", 0)
+        total = d.get("total", 0)
+        reds = d.get("reds", 0)
+        empates = d.get("empates", 0)
+
+        wins_hora = d.get("wins_hora", 0)
+        losses_hora = d.get("losses_hora", 0)
+        total_hora = d.get("total_hora", 0)
+        reds_hora = d.get("reds_hora", 0)
+        empates_hora = d.get("empates_hora", 0)
+
+        ultimo_relatorio = d.get("ultimo_relatorio", time.time())
+        offset = d.get("offset")
+        rodando = d.get("rodando", True)
+        ultimo_update = d.get("ultimo_update", time.time())
+
+        historico = [
+            x for x in historico
+            if x in ("B", "P")
+        ][-250:]
+
+        print("Estado anterior recuperado.")
+
+    except Exception as erro:
+        print("Erro ao carregar estado:", erro)
+
 
 # ============================================================
 # TELEGRAM
@@ -106,71 +155,111 @@ rodando = True
 
 def enviar(msg):
     try:
-        r = requests.post(
+        r = HTTP.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
             data={
                 "chat_id": CHAT_ID,
                 "text": msg
             },
-            timeout=10
+            timeout=TIMEOUT_TELEGRAM
         )
-        r.raise_for_status()
 
-    except requests.RequestException as e:
-        print("Erro Telegram:", e)
+        r.raise_for_status()
+        return r.json().get("ok", False)
+
+    except Exception as erro:
+        print("Erro Telegram:", erro)
+        return False
+
+
+def placar():
+    if total == 0:
+        return 0
+
+    return wins / total * 100
+
+
+def placar_hora():
+    if total_hora == 0:
+        return 0
+
+    return wins_hora / total_hora * 100
 
 
 def verificar_comandos():
     global offset, rodando
 
     try:
-        params = {}
+        params = {"timeout": 0}
 
         if offset is not None:
             params["offset"] = offset
 
-        r = requests.get(
+        r = HTTP.get(
             f"https://api.telegram.org/bot{TOKEN}/getUpdates",
             params=params,
-            timeout=10
+            timeout=TIMEOUT_TELEGRAM
         )
 
-        r.raise_for_status()
+        dados = r.json()
 
-        for update in r.json().get("result", []):
+        if not dados.get("ok"):
+            return
+
+        for update in dados.get("result", []):
+
             offset = update["update_id"] + 1
 
-            if "message" not in update:
+            mensagem = update.get("message") or update.get("channel_post")
+
+            if not mensagem:
                 continue
 
-            texto = update["message"].get("text", "").strip()
+            texto = mensagem.get("text", "").strip()
+            comando = texto.split()[0].split("@")[0].lower() if texto else ""
 
-            if texto == "/stop":
+            if comando == "/stop":
                 rodando = False
                 enviar("⛔ BOT PAUSADO")
+                salvar_estado()
 
-            elif texto == "/start":
+            elif comando == "/start":
                 rodando = True
                 enviar("▶️ BOT ATIVADO")
+                salvar_estado()
 
-            elif texto == "/status":
-                enviar(f"""
-📊 STATUS DO BOT
+            elif comando == "/status":
 
-🏆 Wins: {wins}
-❌ Losses: {losses}
-🔴 Reds acumulados: {reds}
+                lado = (
+                    "BANKER" if entrada_ativa == "B"
+                    else "PLAYER" if entrada_ativa == "P"
+                    else "Nenhuma"
+                )
 
-📈 Aproveitamento ponderado: {placar():.2f}%
-🎯 Winrate: {winrate_operacoes():.2f}%
+                enviar(
+                    "📊 STATUS DO BOT\n\n"
+                    f"🏆 Wins: {wins}\n"
+                    f"❌ Losses: {losses}\n"
+                    f"🔴 Reds: {reds}\n"
+                    f"⚖️ Empates: {empates}\n"
+                    f"📈 Winrate: {placar():.2f}%\n\n"
+                    f"🎯 Entrada ativa: {lado}\n"
+                    f"♻️ Gale: {gale}/{MAX_GALE}\n"
+                    f"📊 Score original: {score_entrada}\n"
+                    f"📚 Histórico: {len(historico)}\n"
+                    f"⚙️ Bot: {'ATIVO' if rodando else 'PAUSADO'}\n\n"
+                    "🕐 PLACAR DA HORA\n"
+                    f"🏆 Wins: {wins_hora}\n"
+                    f"❌ Losses: {losses_hora}\n"
+                    f"🔴 Reds: {reds_hora}\n"
+                    f"📈 Winrate: {placar_hora():.2f}%"
+                )
 
-🎯 Gale: {gale}
-📚 Histórico salvo: {len(historico)}
-📡 Última rodada: {ultimo_game}
-""")
+                salvar_estado()
 
-    except requests.RequestException as e:
-        print("Erro nos comandos:", e)
+    except Exception as erro:
+        print("Erro nos comandos:", erro)
+
 
 # ============================================================
 # API
@@ -178,240 +267,102 @@ def verificar_comandos():
 
 def pegar_dados():
     try:
-        r = requests.get(URL, timeout=10)
+        r = HTTP.get(URL, timeout=TIMEOUT_API)
         r.raise_for_status()
 
-        data = r.json()["data"]
+        data = r.json()
 
-        game_id = data["id"]
-        outcome = data["result"]["outcome"]
+        game_id = data["data"]["id"]
+        outcome = data["data"]["result"]["outcome"]
 
-        mapa = {
-            "Banker": "B",
-            "Player": "P",
-            "Tie": "T"
-        }
+        if outcome == "Banker":
+            return str(game_id), "B"
 
-        return game_id, mapa.get(outcome)
+        elif outcome == "Player":
+            return str(game_id), "P"
 
-    except (
-        requests.RequestException,
-        KeyError,
-        TypeError,
-        ValueError
-    ) as e:
-        print("Erro na API:", e)
+        elif outcome == "Tie":
+            return str(game_id), "T"
+
+    except Exception as erro:
+        print("Erro API:", erro)
 
     return None, None
 
-# ============================================================
-# ANALISE 1 — CONTEXTO
-# ============================================================
-
-def analisar_contexto(h):
-    """
-    Examina uma janela ampla, não apenas as ultimas 8 rodadas.
-    Mede desequilibrio e identifica se existe direcao dominante.
-    """
-
-    janela = h[-40:]
-
-    if len(janela) < 40:
-        return None, 0
-
-    b = janela.count("B")
-    p = janela.count("P")
-
-    diferenca = (b - p) / len(janela)
-
-    if abs(diferenca) < 0.12:
-        return None, abs(diferenca)
-
-    lado = "B" if diferenca > 0 else "P"
-
-    return lado, abs(diferenca)
-
 
 # ============================================================
-# ANALISE 2 — ESTRUTURA
-# ============================================================
-
-def analisar_estrutura(h):
-    """
-    Examina distribuicao dos blocos, alternancias e sequencias.
-    Nao escolhe Banker ou Player sozinha.
-    """
-
-    if len(h) < 20:
-        return None
-
-    blocos = []
-    atual = h[0]
-    tamanho = 1
-
-    for resultado in h[1:]:
-        if resultado == atual:
-            tamanho += 1
-        else:
-            blocos.append((atual, tamanho))
-            atual = resultado
-            tamanho = 1
-
-    blocos.append((atual, tamanho))
-
-    if len(blocos) < 5:
-        return None
-
-    tamanhos = [t for _, t in blocos]
-
-    alternancias = sum(
-        1 for i in range(1, len(h))
-        if h[i] != h[i - 1]
-    )
-
-    proporcao_alternancia = alternancias / (len(h) - 1)
-
-    media_bloco = sum(tamanhos) / len(tamanhos)
-
-    maior_bloco = max(tamanhos)
-
-    return {
-        "alternancia": proporcao_alternancia,
-        "media_bloco": media_bloco,
-        "maior_bloco": maior_bloco,
-        "quantidade_blocos": len(blocos)
-    }
-
-
-# ============================================================
-# ANALISE 3 — TRANSICAO
-# ============================================================
-
-def analisar_transicao(h):
-    """
-    Compara dois periodos consecutivos.
-    Verifica se a direcao recente mudou em relacao ao periodo anterior.
-    """
-
-    if len(h) < 24:
-        return None, 0
-
-    anterior = h[-24:-12]
-    recente = h[-12:]
-
-    def desequilibrio(janela):
-        return (
-            janela.count("B") - janela.count("P")
-        ) / len(janela)
-
-    d_anterior = desequilibrio(anterior)
-    d_recente = desequilibrio(recente)
-
-    if abs(d_recente) < 0.17:
-        return None, abs(d_recente)
-
-    lado = "B" if d_recente > 0 else "P"
-
-    intensidade = abs(d_recente - d_anterior)
-
-    return lado, intensidade
-
-
-# ============================================================
-# DECISOR CENTRAL
+# ESTRATEGIA ANTIGA - PRESERVADA
 # ============================================================
 
 def analisar(h):
 
-    if len(h) < MINIMO_HISTORICO:
+    if len(h) < 6:
         return None, 0
 
-    contexto, forca_contexto = analisar_contexto(h)
+    ult = h[-8:]
 
-    estrutura = analisar_estrutura(h)
+    score = 0
+    entrada = None
 
-    transicao, intensidade_transicao = analisar_transicao(h)
+    b = ult.count("B")
+    p = ult.count("P")
 
-    print("\n========== ANALISE ==========")
-    print("Historico:", len(h))
-    print("Contexto:", contexto, forca_contexto)
-    print("Estrutura:", estrutura)
-    print("Transicao:", transicao, intensidade_transicao)
+    if b >= 6:
+        score += 3
+        entrada = "B"
 
-    # Sem contexto direcional, nao existe entrada.
-    if contexto is None:
-        print("DECISAO: SEM DIRECAO")
-        return None, 0
+    elif p >= 6:
+        score += 3
+        entrada = "P"
 
-    # A transicao precisa confirmar o contexto.
-    # Se estiver neutra ou contraria, nao forcar entrada.
-    if transicao is None:
-        print("DECISAO: TRANSICAO INDEFINIDA")
-        return None, 0
+    elif b >= 5:
+        score += 2
+        entrada = "B"
 
-    if contexto != transicao:
-        print("DECISAO: CONFLITO ENTRE CONTEXTO E TRANSICAO")
-        return None, 0
+    elif p >= 5:
+        score += 2
+        entrada = "P"
 
-    if estrutura is None:
-        print("DECISAO: ESTRUTURA INSUFICIENTE")
-        return None, 0
+    if ult[-4:] == ["B", "B", "B", "B"]:
+        score += 2
+        entrada = "P"
 
-    # Evita interpretar estruturas extremamente irregulares
-    # como se fossem uma confirmacao.
-    alternancia = estrutura["alternancia"]
-    media_bloco = estrutura["media_bloco"]
+    elif ult[-4:] == ["P", "P", "P", "P"]:
+        score += 2
+        entrada = "B"
 
-    if alternancia > 0.85:
-        print("DECISAO: ESTRUTURA MUITO ALTERNADA")
-        return None, 0
-
-    if media_bloco < 1.05:
-        print("DECISAO: ESTRUTURA INSTAVEL")
-        return None, 0
-
-    # Score experimental: classificacao de consistencia,
-    # ainda sem calibracao estatistica.
-    score = 6
-
-    if forca_contexto >= 0.20:
+    if len(ult) >= 3 and ult[-1] == ult[-2]:
         score += 1
 
-    if forca_contexto >= 0.30:
-        score += 1
+    alternancias = sum(
+        1 for i in range(len(ult) - 1)
+        if ult[i] != ult[i + 1]
+    )
 
-    if intensidade_transicao >= 0.25:
-        score += 1
+    if alternancias >= 6:
+        return None, 0
 
-    if intensidade_transicao >= 0.50:
-        score += 1
+    if alternancias >= 4:
+        score -= 1
 
-    score = min(score, 10)
-
-    print("DIRECAO:", contexto)
-    print("SCORE:", score)
-    print("==============================\n")
-
-    if score < SCORE_MINIMO:
+    if score < 3:
         return None, score
 
-    return contexto, score
+    return entrada, score
 
 
 # ============================================================
-# ENTRADAS
+# NOTIFICACOES
 # ============================================================
 
 def enviar_entrada(entrada, score):
-
     nome = "BANKER" if entrada == "B" else "PLAYER"
 
-    enviar(f"""
-🚨 ENTRADA
-
-🎯 {nome}
-📊 Score: {score}/10
-""")
+    enviar(
+        "🚨 ENTRADA\n\n"
+        f"🎯 {nome}\n"
+        f"📊 Score: {score}/10"
+    )
 
 
 # ============================================================
@@ -420,63 +371,26 @@ def enviar_entrada(entrada, score):
 
 def atualizar_stats(win, reds_perdidos=0):
     global wins, losses, total, reds
+    global wins_hora, losses_hora, total_hora, reds_hora
 
     total += 1
+    total_hora += 1
 
     if win:
         wins += 1
+        wins_hora += 1
+
     else:
         losses += 1
+        losses_hora += 1
+
         reds += reds_perdidos
-
-
-def placar():
-    denominador = wins + reds
-
-    if denominador == 0:
-        return 0
-
-    return wins / denominador * 100
-
-
-def winrate_operacoes():
-    if total == 0:
-        return 0
-
-    return wins / total * 100
-
-
-def enviar_relatorio():
-
-    enviar(f"""
-📊 RELATÓRIO
-
-🏆 Wins: {wins}
-❌ Losses: {losses}
-🔴 Reds acumulados: {reds}
-
-📈 Aproveitamento ponderado: {placar():.2f}%
-🎯 Winrate: {winrate_operacoes():.2f}%
-
-📋 Operações concluídas: {total}
-""")
+        reds_hora += reds_perdidos
 
 
 # ============================================================
-# FINALIZACAO
+# RESULTADOS DAS OPERACOES
 # ============================================================
-
-def finalizar_loss(quantidade_reds):
-    global entrada_ativa, gale, score_entrada
-
-    atualizar_stats(False, quantidade_reds)
-
-    enviar("❌ LOSS")
-
-    entrada_ativa = None
-    gale = 0
-    score_entrada = 0
-
 
 def finalizar_win():
     global entrada_ativa, gale, score_entrada
@@ -492,19 +406,147 @@ def finalizar_win():
     gale = 0
     score_entrada = 0
 
+    salvar_estado()
+
+
+def finalizar_loss(quantidade_reds):
+    global entrada_ativa, gale, score_entrada
+
+    atualizar_stats(False, quantidade_reds)
+
+    enviar("❌ LOSS")
+
+    entrada_ativa = None
+    gale = 0
+    score_entrada = 0
+
+    salvar_estado()
+
+
+# ============================================================
+# RELATORIO HORARIO
+# ============================================================
+
+def enviar_relatorio():
+    global wins_hora, losses_hora, total_hora
+    global reds_hora, empates_hora
+
+    mensagem = (
+        "🕐 RELATÓRIO DA ÚLTIMA HORA\n\n"
+        f"🏆 Wins: {wins_hora}\n"
+        f"❌ Losses: {losses_hora}\n"
+        f"🔴 Reds: {reds_hora}\n"
+        f"⚖️ Empates: {empates_hora}\n"
+        f"📋 Operações: {total_hora}\n"
+        f"📈 Winrate: {placar_hora():.2f}%\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "📊 PLACAR GERAL\n\n"
+        f"🏆 Wins: {wins}\n"
+        f"❌ Losses: {losses}\n"
+        f"🔴 Reds: {reds}\n"
+        f"📈 Winrate: {placar():.2f}%"
+    )
+
+    if enviar(mensagem):
+        wins_hora = 0
+        losses_hora = 0
+        total_hora = 0
+        reds_hora = 0
+        empates_hora = 0
+
+        salvar_estado()
+
+
+# ============================================================
+# PROCESSAMENTO
+# ============================================================
+
+def processar_resultado(resultado):
+    global entrada_ativa, gale, score_entrada
+    global empates, empates_hora
+
+    if resultado == "T":
+        empates += 1
+        empates_hora += 1
+
+        if entrada_ativa is not None:
+            enviar("⚖️ TIE - entrada mantida. Gale nao consumido.")
+
+        salvar_estado()
+        return
+
+    historico.append(resultado)
+
+    if len(historico) > 250:
+        del historico[:-250]
+
+    tinha_entrada = entrada_ativa is not None
+
+    pode_nova_entrada = True
+
+    if tinha_entrada:
+
+        if resultado == entrada_ativa:
+            finalizar_win()
+
+        elif gale == 0:
+
+            nova_entrada, novo_score = analisar(historico)
+
+            if (
+                MAX_GALE >= 1
+                and nova_entrada == entrada_ativa
+                and novo_score > score_entrada
+                and novo_score >= 3
+            ):
+
+                gale = 1
+
+                nome = "BANKER" if entrada_ativa == "B" else "PLAYER"
+
+                enviar(
+                    "⚠️ GALE 1 LIBERADO\n\n"
+                    f"🎯 {nome}\n"
+                    f"📊 Novo score: {novo_score}\n"
+                    f"📈 Score anterior: {score_entrada}"
+                )
+
+            else:
+                finalizar_loss(1)
+                pode_nova_entrada = False
+
+        else:
+            finalizar_loss(3)
+            pode_nova_entrada = False
+
+    if entrada_ativa is None and pode_nova_entrada and rodando:
+
+        entrada, score = analisar(historico)
+
+        if entrada is not None and score >= 3:
+            entrada_ativa = entrada
+            score_entrada = score
+            gale = 0
+
+            enviar_entrada(entrada, score)
+
+    salvar_estado()
+
 
 # ============================================================
 # INICIALIZACAO
 # ============================================================
 
-print("BOT BACCARAT INICIADO")
-print("Historico persistente:", len(historico))
+carregar_estado()
 
 enviar(
-    "🚀 BOT BACCARAT INICIADO\n"
-    "Motor de analise experimental carregado."
+    "🚀 BOT BACCARAT INICIADO\n\n"
+    "✅ Estratégia antiga restaurada\n"
+    "✅ Gale 1 condicionado\n"
+    "✅ TIE sem consumir Gale\n"
+    "✅ Relatórios horários separados\n"
+    "✅ Histórico e estatísticas salvos"
 )
-
 
 # ============================================================
 # LOOP PRINCIPAL
@@ -514,119 +556,53 @@ while True:
 
     verificar_comandos()
 
-    if not rodando:
-        time.sleep(1)
-        continue
-
     agora = time.time()
 
     if agora - ultimo_update > TEMPO_LIMITE:
 
-        if not aviso_sincronizacao:
+        if not ja_resetou:
             enviar(
-                "⚠️ Sem novo resultado ha mais de 120 segundos. "
-                "Tentando sincronizar..."
+                "⚠️ SEM SINCRONIZACAO\n"
+                "A API nao apresentou novo resultado dentro do limite."
             )
-            aviso_sincronizacao = True
+
+            # Nao apaga a operacao nem inventa resultado.
+            entrada_ativa = None
+            gale = 0
+            score_entrada = 0
+
+            ja_resetou = True
+            salvar_estado()
+
+        if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
+            enviar_relatorio()
+            ultimo_relatorio = agora
+            salvar_estado()
+
+        time.sleep(1)
+        continue
 
     game_id, resultado = pegar_dados()
 
-    if not game_id or not resultado:
-        time.sleep(INTERVALO_CONSULTA)
+    if game_id is None or resultado is None:
+        time.sleep(1)
         continue
 
-    if str(game_id) == str(ultimo_game):
-        time.sleep(INTERVALO_CONSULTA)
+    if game_id == ultimo_game:
+        time.sleep(1)
         continue
 
-    # Registra a rodada antes de processa-la.
-    if not salvar_resultado(game_id, resultado):
-        time.sleep(INTERVALO_CONSULTA)
-        continue
-
-    ultimo_game = str(game_id)
+    ultimo_game = game_id
     ultimo_update = time.time()
-    aviso_sincronizacao = False
+    ja_resetou = False
 
-    print("NOVA RODADA:", game_id, resultado)
+    print("RESULTADO:", resultado)
 
-    # TIE nao consome tentativa nem Gale.
-    if resultado == "T":
+    processar_resultado(resultado)
 
-        if entrada_ativa is not None:
-            enviar("⚖️ TIE - GALE NAO CONSUMIDO")
-
-        time.sleep(INTERVALO_CONSULTA)
-        continue
-
-    historico.append(resultado)
-
-    pode_nova_entrada = True
-
-    # --------------------------------------------------------
-    # RESOLUCAO DA ENTRADA ATIVA
-    # --------------------------------------------------------
-
-    if entrada_ativa is not None:
-
-        if resultado == entrada_ativa:
-            finalizar_win()
-
-        else:
-
-            if gale == 0:
-
-                nova_entrada, novo_score = analisar(historico)
-
-                print(
-                    "REANALISE GALE:",
-                    nova_entrada,
-                    novo_score
-                )
-
-                if (
-                    nova_entrada == entrada_ativa
-                    and novo_score > score_entrada
-                ):
-
-                    gale = 1
-                    enviar("⚠️ GALE 1")
-
-                else:
-
-                    finalizar_loss(1)
-                    pode_nova_entrada = False
-
-            else:
-
-                finalizar_loss(3)
-                pode_nova_entrada = False
-
-    # --------------------------------------------------------
-    # NOVA ENTRADA
-    # --------------------------------------------------------
-
-    if entrada_ativa is None and pode_nova_entrada:
-
-        entrada, score = analisar(historico)
-
-        if entrada:
-
-            entrada_ativa = entrada
-            gale = 0
-            score_entrada = score
-
-            enviar_entrada(entrada, score)
-
-    # --------------------------------------------------------
-    # RELATORIO
-    # --------------------------------------------------------
-
-    agora = time.time()
-
-    if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
-
+    if time.time() - ultimo_relatorio >= INTERVALO_RELATORIO:
         enviar_relatorio()
-        ultimo_relatorio = agora
+        ultimo_relatorio = time.time()
+        salvar_estado()
 
-    time.sleep(INTERVALO_CONSULTA)
+    time.sleep(1)
