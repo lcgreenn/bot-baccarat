@@ -1,7 +1,23 @@
-import requests
-import time
+# ============================================================
+# BOT BACCARAT - VERSAO CONSOLIDADA
+# API: Evolution Speed Baccarat A
+# Telegram: @lcgreenbaccarat
+#
+# IMPORTANTE:
+# - Substitua TOKEN pelo NOVO token emitido no BotFather.
+# - O token antigo foi exposto no GitHub e deve ser revogado.
+# - Score e leitura de padroes sao heuristicas, nao probabilidades.
+# - A API consultada retorna o resultado mais recente; ela nao
+#   garante recuperacao de rodadas perdidas durante uma queda.
+# ============================================================
+
 import json
 import os
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
 
 # ============================================================
 # CONFIGURACOES
@@ -12,387 +28,827 @@ CHAT_ID = "@lcgreenbaccarat"
 
 URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/latest"
 
+# Gale 1: somente continua se a releitura indicar o MESMO lado
+# e score estritamente maior que o score da entrada original.
 MAX_GALE = 1
-TEMPO_LIMITE = 120
+
+# O score representa clareza/coerencia do cenario, nao chance real.
+SCORE_MINIMO = 6.0
+
+# Analise em tres escalas sem somar janelas sobrepostas como votos.
+MINIMO_HISTORICO = 40
+JANELA_CURTA = 10
+JANELA_MEDIA = 20
+JANELA_ANTERIOR = 20
+MAX_HISTORICO = 250
+
+# Limites do classificador de regime.
+LIMITE_ALTERNANCIA_CURTA = 0.78
+LIMITE_ALTERNANCIA_MEDIA = 0.70
+LIMITE_ALTERNANCIA_ANTERIOR = 0.62
+
+LIMITE_CONTINUIDADE_CURTA = 0.44
+LIMITE_CONTINUIDADE_MEDIA = 0.48
+LIMITE_CONTINUIDADE_ANTERIOR = 0.52
+
+# Uma mudanca brusca entre os dois blocos medios sugere transicao.
+LIMITE_MUDANCA_REGIME = 0.23
+
+# Condicoes adicionais para liberar um cenario.
+MINIMO_TROCAS_ALTERNANCIA_LOCAL = 0.67
+MINIMO_COBERTURA_SEQUENCIAS = 0.50
+SEQUENCIA_SURF_MINIMA = 2
+SEQUENCIA_SURF_MAXIMA = 6
+
 INTERVALO_RELATORIO = 3600
+TEMPO_LIMITE_AVISO = 120
+GAP_MAXIMO_CONTEXTO = 120
+INTERVALO_POLL = 1.0
+TIMEOUT_API = 10
+TIMEOUT_TELEGRAM = 8
+
 ARQUIVO_ESTADO = "estado_bot_baccarat.json"
 
-TIMEOUT_API = 10
-TIMEOUT_TELEGRAM = 10
-
 # ============================================================
-# VALIDACAO
+# VALIDACAO INICIAL
 # ============================================================
 
-if TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
-    raise RuntimeError("Configure o token novo do Telegram.")
+if not TOKEN or TOKEN == "COLOQUE_SEU_TOKEN_NOVO_AQUI":
+    raise RuntimeError(
+        "Configure TOKEN com o token NOVO do Telegram antes de iniciar. "
+        "Nao reutilize o token que foi exposto no GitHub."
+    )
+
+if not CHAT_ID:
+    raise RuntimeError("Configure CHAT_ID com o canal do Telegram.")
 
 HTTP = requests.Session()
+HTTP.headers.update({"User-Agent": "BotBaccarat/2.0"})
 
 # ============================================================
-# ESTADO
+# ESTADO E PERSISTENCIA
 # ============================================================
 
-entrada_ativa = None
-score_entrada = 0
-gale = 0
+ESTADO_PADRAO = {
+    "historico": [],
+    "ultimo_game": None,
+    "ultimo_resultado_em": None,
+    "shoe_id": None,
+    "wins": 0,
+    "losses": 0,
+    "total": 0,
+    "reds": 0,
+    "empates": 0,
+    "entrada_ativa": None,
+    "gale": 0,
+    "score_entrada": 0.0,
+    "rodando": True,
+    "telegram_offset": None,
+    "ultimo_relatorio": time.time(),
+}
 
-ultimo_game = None
-historico = []
 
-wins = 0
-losses = 0
-total = 0
-reds = 0
-empates = 0
+def carregar_estado() -> Dict[str, Any]:
+    estado = dict(ESTADO_PADRAO)
 
-wins_hora = 0
-losses_hora = 0
-total_hora = 0
-reds_hora = 0
-empates_hora = 0
+    try:
+        if os.path.exists(ARQUIVO_ESTADO):
+            with open(ARQUIVO_ESTADO, "r", encoding="utf-8") as arquivo:
+                salvo = json.load(arquivo)
 
-ultimo_relatorio = time.time()
+            if isinstance(salvo, dict):
+                estado.update(salvo)
 
-offset = None
-rodando = True
+    except (OSError, json.JSONDecodeError) as erro:
+        print("Nao foi possivel carregar o estado salvo:", erro)
 
-ultimo_update = time.time()
-ja_resetou = False
+    # Validacao defensiva para evitar estado corrompido.
+    hist = estado.get("historico", [])
+    if not isinstance(hist, list):
+        hist = []
+    estado["historico"] = [x for x in hist if x in ("B", "P")][-MAX_HISTORICO:]
 
-# ============================================================
-# PERSISTENCIA
-# ============================================================
+    for chave in ("wins", "losses", "total", "reds", "empates", "gale"):
+        try:
+            estado[chave] = int(estado.get(chave, 0))
+        except (TypeError, ValueError):
+            estado[chave] = 0
 
-def salvar_estado():
+    try:
+        estado["score_entrada"] = float(estado.get("score_entrada", 0.0))
+    except (TypeError, ValueError):
+        estado["score_entrada"] = 0.0
+
+    if estado.get("entrada_ativa") not in (None, "B", "P"):
+        estado["entrada_ativa"] = None
+        estado["gale"] = 0
+        estado["score_entrada"] = 0.0
+
+    return estado
+
+
+def salvar_estado() -> None:
     dados = {
-        "entrada_ativa": entrada_ativa,
-        "score_entrada": score_entrada,
-        "gale": gale,
+        "historico": historico[-MAX_HISTORICO:],
         "ultimo_game": ultimo_game,
-        "historico": historico[-250:],
+        "ultimo_resultado_em": ultimo_update,
+        "shoe_id": shoe_id,
         "wins": wins,
         "losses": losses,
         "total": total,
         "reds": reds,
         "empates": empates,
-        "wins_hora": wins_hora,
-        "losses_hora": losses_hora,
-        "total_hora": total_hora,
-        "reds_hora": reds_hora,
-        "empates_hora": empates_hora,
-        "ultimo_relatorio": ultimo_relatorio,
-        "offset": offset,
+        "entrada_ativa": entrada_ativa,
+        "gale": gale,
+        "score_entrada": score_entrada,
         "rodando": rodando,
-        "ultimo_update": ultimo_update
+        "telegram_offset": offset,
+        "ultimo_relatorio": ultimo_relatorio,
     }
 
+    arquivo_temporario = ARQUIVO_ESTADO + ".tmp"
     try:
-        temporario = ARQUIVO_ESTADO + ".tmp"
-
-        with open(temporario, "w", encoding="utf-8") as f:
-            json.dump(dados, f, ensure_ascii=False, indent=2)
-
-        os.replace(temporario, ARQUIVO_ESTADO)
-
-    except Exception as erro:
+        with open(arquivo_temporario, "w", encoding="utf-8") as arquivo:
+            json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+        os.replace(arquivo_temporario, ARQUIVO_ESTADO)
+    except OSError as erro:
         print("Erro ao salvar estado:", erro)
 
 
-def carregar_estado():
-    global entrada_ativa, score_entrada, gale
-    global ultimo_game, historico
-    global wins, losses, total, reds, empates
-    global wins_hora, losses_hora, total_hora
-    global reds_hora, empates_hora
-    global ultimo_relatorio, offset, rodando, ultimo_update
+_estado = carregar_estado()
 
-    if not os.path.exists(ARQUIVO_ESTADO):
-        return
+historico: List[str] = _estado["historico"]
+ultimo_game = _estado.get("ultimo_game")
+shoe_id = _estado.get("shoe_id")
 
-    try:
-        with open(ARQUIVO_ESTADO, "r", encoding="utf-8") as f:
-            d = json.load(f)
+wins = _estado["wins"]
+losses = _estado["losses"]
+total = _estado["total"]
+reds = _estado["reds"]
+empates = _estado["empates"]
 
-        entrada_ativa = d.get("entrada_ativa")
-        score_entrada = d.get("score_entrada", 0)
-        gale = d.get("gale", 0)
+entrada_ativa = _estado.get("entrada_ativa")
+gale = _estado["gale"]
+score_entrada = _estado["score_entrada"]
 
-        ultimo_game = d.get("ultimo_game")
-        historico = d.get("historico", [])
+rodando = bool(_estado.get("rodando", True))
+offset = _estado.get("telegram_offset")
+ultimo_relatorio = float(_estado.get("ultimo_relatorio", time.time()))
 
-        wins = d.get("wins", 0)
-        losses = d.get("losses", 0)
-        total = d.get("total", 0)
-        reds = d.get("reds", 0)
-        empates = d.get("empates", 0)
+try:
+    ultimo_update = float(_estado.get("ultimo_resultado_em") or time.time())
+except (TypeError, ValueError):
+    ultimo_update = time.time()
 
-        wins_hora = d.get("wins_hora", 0)
-        losses_hora = d.get("losses_hora", 0)
-        total_hora = d.get("total_hora", 0)
-        reds_hora = d.get("reds_hora", 0)
-        empates_hora = d.get("empates_hora", 0)
-
-        ultimo_relatorio = d.get("ultimo_relatorio", time.time())
-        offset = d.get("offset")
-        rodando = d.get("rodando", True)
-        ultimo_update = d.get("ultimo_update", time.time())
-
-        historico = [
-            x for x in historico
-            if x in ("B", "P")
-        ][-250:]
-
-        print("Estado anterior recuperado.")
-
-    except Exception as erro:
-        print("Erro ao carregar estado:", erro)
-
+aviso_sincronizacao = False
+aviso_sem_shoe_id = False
 
 # ============================================================
 # TELEGRAM
 # ============================================================
 
-def enviar(msg):
+
+def enviar(mensagem: str) -> bool:
+    """Envia mensagem ao Telegram sem derrubar o processo em falhas de rede."""
     try:
-        r = HTTP.post(
+        resposta = HTTP.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={
-                "chat_id": CHAT_ID,
-                "text": msg
-            },
-            timeout=TIMEOUT_TELEGRAM
+            data={"chat_id": CHAT_ID, "text": mensagem[:4096]},
+            timeout=TIMEOUT_TELEGRAM,
         )
+        resposta.raise_for_status()
+        dados = resposta.json()
+        if not dados.get("ok", False):
+            print("Telegram recusou a mensagem:", dados)
+            return False
+        return True
 
-        r.raise_for_status()
-        return r.json().get("ok", False)
-
-    except Exception as erro:
-        print("Erro Telegram:", erro)
+    except (requests.RequestException, ValueError) as erro:
+        print("Erro ao enviar Telegram:", erro)
         return False
 
 
-def placar():
-    if total == 0:
-        return 0
-
-    return wins / total * 100
+def winrate_operacoes() -> float:
+    return (wins / total * 100.0) if total else 0.0
 
 
-def placar_hora():
-    if total_hora == 0:
-        return 0
-
-    return wins_hora / total_hora * 100
+def placar_ponderado() -> float:
+    denominador = wins + reds
+    return (wins / denominador * 100.0) if denominador else 0.0
 
 
-def verificar_comandos():
+def texto_status() -> str:
+    if entrada_ativa == "B":
+        estado_entrada = "BANKER"
+    elif entrada_ativa == "P":
+        estado_entrada = "PLAYER"
+    else:
+        estado_entrada = "Nenhuma"
+
+    return (
+        "📊 STATUS DO BOT\n\n"
+        f"🏆 Wins: {wins}\n"
+        f"❌ Losses: {losses}\n"
+        f"🔴 Reds acumulados: {reds}\n"
+        f"⚖️ Empates observados: {empates}\n"
+        f"📈 Aproveitamento ponderado: {placar_ponderado():.2f}%\n"
+        f"🎯 Winrate das operações: {winrate_operacoes():.2f}%\n\n"
+        f"📌 Estado: {'ATIVO' if rodando else 'PAUSADO'}\n"
+        f"🎯 Entrada em aberto: {estado_entrada}\n"
+        f"♻️ Gale atual: {gale}/{MAX_GALE}\n"
+        f"📊 Score da entrada: {score_entrada:.1f}/10\n"
+        f"📚 Histórico disponível: {len(historico)} resultados\n"
+        f"🆔 Shoe ID detectado: {'Sim' if shoe_id is not None else 'Não'}"
+    )
+
+
+def verificar_comandos() -> None:
     global offset, rodando
 
+    parametros: Dict[str, Any] = {"timeout": 0}
+    if offset is not None:
+        parametros["offset"] = offset
+
     try:
-        params = {"timeout": 0}
-
-        if offset is not None:
-            params["offset"] = offset
-
-        r = HTTP.get(
+        resposta = HTTP.get(
             f"https://api.telegram.org/bot{TOKEN}/getUpdates",
-            params=params,
-            timeout=TIMEOUT_TELEGRAM
+            params=parametros,
+            timeout=TIMEOUT_TELEGRAM,
         )
+        resposta.raise_for_status()
+        dados = resposta.json()
 
-        dados = r.json()
-
-        if not dados.get("ok"):
+        if not dados.get("ok", False):
             return
 
         for update in dados.get("result", []):
-
-            offset = update["update_id"] + 1
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                offset = update_id + 1
 
             mensagem = update.get("message") or update.get("channel_post")
-
-            if not mensagem:
+            if not isinstance(mensagem, dict):
                 continue
 
-            texto = mensagem.get("text", "").strip()
-            comando = texto.split()[0].split("@")[0].lower() if texto else ""
+            texto = str(mensagem.get("text", "")).strip()
+            if not texto.startswith("/"):
+                continue
 
-            if comando == "/stop":
-                rodando = False
-                enviar("⛔ BOT PAUSADO")
+            comando = texto.split()[0].split("@")[0].lower()
+
+            if comando == "/start":
+                rodando = True
+                enviar("▶️ BOT ATIVADO. Novas entradas liberadas.")
                 salvar_estado()
 
-            elif comando == "/start":
-                rodando = True
-                enviar("▶️ BOT ATIVADO")
+            elif comando == "/stop":
+                # Pausa somente novas entradas; resultados continuam sendo
+                # acompanhados para fechar uma operacao que ja esteja aberta.
+                rodando = False
+                enviar(
+                    "⏸️ BOT PAUSADO. Nenhuma nova entrada sera aberta; "
+                    "uma operacao em andamento continua sendo acompanhada."
+                )
                 salvar_estado()
 
             elif comando == "/status":
+                enviar(texto_status())
 
-                lado = (
-                    "BANKER" if entrada_ativa == "B"
-                    else "PLAYER" if entrada_ativa == "P"
-                    else "Nenhuma"
-                )
-
-                enviar(
-                    "📊 STATUS DO BOT\n\n"
-                    f"🏆 Wins: {wins}\n"
-                    f"❌ Losses: {losses}\n"
-                    f"🔴 Reds: {reds}\n"
-                    f"⚖️ Empates: {empates}\n"
-                    f"📈 Winrate: {placar():.2f}%\n\n"
-                    f"🎯 Entrada ativa: {lado}\n"
-                    f"♻️ Gale: {gale}/{MAX_GALE}\n"
-                    f"📊 Score original: {score_entrada}\n"
-                    f"📚 Histórico: {len(historico)}\n"
-                    f"⚙️ Bot: {'ATIVO' if rodando else 'PAUSADO'}\n\n"
-                    "🕐 PLACAR DA HORA\n"
-                    f"🏆 Wins: {wins_hora}\n"
-                    f"❌ Losses: {losses_hora}\n"
-                    f"🔴 Reds: {reds_hora}\n"
-                    f"📈 Winrate: {placar_hora():.2f}%"
-                )
-
-                salvar_estado()
-
-    except Exception as erro:
-        print("Erro nos comandos:", erro)
+    except (requests.RequestException, ValueError) as erro:
+        print("Erro ao verificar comandos:", erro)
 
 
 # ============================================================
-# API
+# API BACCARAT
 # ============================================================
 
-def pegar_dados():
+
+def normalizar_resultado(valor: Any) -> Optional[str]:
+    if not isinstance(valor, str):
+        return None
+
+    valor = valor.strip().lower()
+    mapa = {
+        "banker": "B",
+        "player": "P",
+        "tie": "T",
+        "b": "B",
+        "p": "P",
+        "t": "T",
+    }
+    return mapa.get(valor)
+
+
+def extrair_shoe_id(objeto: Any) -> Optional[str]:
+    """Procura identificadores explicitamente relacionados ao shoe, se existirem."""
+    chaves_validas = {
+        "shoeid", "shoe_id", "shoenumber", "shoe_number", "shoeidentifier"
+    }
+
+    if isinstance(objeto, dict):
+        for chave, valor in objeto.items():
+            chave_normalizada = re.sub(r"[^a-z0-9]", "", str(chave).lower())
+            if chave_normalizada in chaves_validas and isinstance(valor, (str, int)):
+                if str(valor).strip():
+                    return str(valor).strip()
+
+        for valor in objeto.values():
+            encontrado = extrair_shoe_id(valor)
+            if encontrado is not None:
+                return encontrado
+
+    elif isinstance(objeto, list):
+        for item in objeto:
+            encontrado = extrair_shoe_id(item)
+            if encontrado is not None:
+                return encontrado
+
+    return None
+
+
+def pegar_dados() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     try:
-        r = HTTP.get(URL, timeout=TIMEOUT_API)
-        r.raise_for_status()
+        resposta = HTTP.get(URL, timeout=TIMEOUT_API)
+        resposta.raise_for_status()
+        dados = resposta.json()
 
-        data = r.json()
+        bloco = dados.get("data", dados) if isinstance(dados, dict) else {}
+        if not isinstance(bloco, dict):
+            return None, None, None
 
-        game_id = data["data"]["id"]
-        outcome = data["data"]["result"]["outcome"]
+        game_id = bloco.get("id")
+        resultado_bruto = bloco.get("result", {})
+        if not isinstance(resultado_bruto, dict):
+            resultado_bruto = {}
 
-        if outcome == "Banker":
-            return str(game_id), "B"
+        resultado = normalizar_resultado(resultado_bruto.get("outcome"))
+        if game_id is None or resultado is None:
+            print("Resposta da API sem ID/outcome reconhecivel.")
+            return None, None, None
 
-        elif outcome == "Player":
-            return str(game_id), "P"
+        shoe_atual = extrair_shoe_id(dados)
+        return str(game_id), resultado, shoe_atual
 
-        elif outcome == "Tie":
-            return str(game_id), "T"
-
-    except Exception as erro:
-        print("Erro API:", erro)
-
-    return None, None
+    except (requests.RequestException, KeyError, TypeError, ValueError) as erro:
+        print("Erro ao buscar resultado:", erro)
+        return None, None, None
 
 
 # ============================================================
-# ESTRATEGIA ANTIGA - PRESERVADA
+# LEITURA ESTRUTURAL: BIG ROAD E ESTRADAS DERIVADAS
 # ============================================================
 
-def analisar(h):
 
-    if len(h) < 6:
-        return None, 0
+def construir_big_road(seq: List[str]) -> Dict[str, Any]:
+    """Constrói as posições do Big Road em uma janela de resultados.
 
-    ult = h[-8:]
+    Empates não criam uma nova casa; são associados à última posição.
+    A construção é descritiva da sequência recebida. Sem shoe_id confiável,
+    não deve ser interpretada como o placar oficial completo de um shoe.
+    """
+    celulas: Dict[Tuple[int, int], str] = {}
+    empates_por_posicao: Dict[Tuple[int, int], int] = {}
+    colocacoes: List[Tuple[int, int, str]] = []
+    ultima_posicao: Optional[Tuple[int, int]] = None
+    ultimo_lado: Optional[str] = None
 
-    score = 0
-    entrada = None
+    for resultado in seq:
+        if resultado == "T":
+            if ultima_posicao is not None:
+                empates_por_posicao[ultima_posicao] = (
+                    empates_por_posicao.get(ultima_posicao, 0) + 1
+                )
+            continue
 
-    b = ult.count("B")
-    p = ult.count("P")
+        if resultado not in ("B", "P"):
+            continue
 
-    if b >= 6:
-        score += 3
-        entrada = "B"
+        if ultima_posicao is None:
+            posicao = (0, 0)
 
-    elif p >= 6:
-        score += 3
-        entrada = "P"
+        else:
+            coluna_atual, linha_atual = ultima_posicao
 
-    elif b >= 5:
-        score += 2
-        entrada = "B"
+            if resultado == ultimo_lado:
+                # Mesma sequencia: desce, se a casa existir e estiver livre.
+                abaixo = (coluna_atual, linha_atual + 1)
+                if linha_atual < 5 and abaixo not in celulas:
+                    posicao = abaixo
+                else:
+                    # Dragon tail/bloqueio: segue para a direita na mesma linha.
+                    nova_coluna = coluna_atual + 1
+                    while (nova_coluna, linha_atual) in celulas:
+                        nova_coluna += 1
+                    posicao = (nova_coluna, linha_atual)
 
-    elif p >= 5:
-        score += 2
-        entrada = "P"
+            else:
+                # Mudou Banker/Player: abre coluna no topo, pulando ocupacoes.
+                nova_coluna = coluna_atual + 1
+                while (nova_coluna, 0) in celulas:
+                    nova_coluna += 1
+                posicao = (nova_coluna, 0)
 
-    if ult[-4:] == ["B", "B", "B", "B"]:
-        score += 2
-        entrada = "P"
+        celulas[posicao] = resultado
+        colocacoes.append((posicao[0], posicao[1], resultado))
+        ultima_posicao = posicao
+        ultimo_lado = resultado
 
-    elif ult[-4:] == ["P", "P", "P", "P"]:
-        score += 2
-        entrada = "B"
+    alturas: Dict[int, int] = {}
+    for coluna, linha in celulas:
+        alturas[coluna] = max(alturas.get(coluna, 0), linha + 1)
 
-    if len(ult) >= 3 and ult[-1] == ult[-2]:
-        score += 1
+    ultima_coluna = max(alturas.keys()) if alturas else -1
+    colunas = [alturas.get(c, 0) for c in range(ultima_coluna + 1)]
 
-    alternancias = sum(
-        1 for i in range(len(ult) - 1)
-        if ult[i] != ult[i + 1]
+    return {
+        "celulas": celulas,
+        "colunas": colunas,
+        "alturas": alturas,
+        "colocacoes": colocacoes,
+        "empates": empates_por_posicao,
+    }
+
+
+def construir_estrada_derivada(big_road: Dict[str, Any], distancia: int) -> List[str]:
+    """Gera marcas R/B pelas regras de comparacao de colunas derivadas.
+
+    distancia 1 = Big Eye Boy; 2 = Small Road; 3 = Cockroach Pig.
+    R significa estrutura repetida; B significa quebra/irregularidade.
+    Essas cores nao significam Banker/Player e nao sao votos independentes.
+    """
+    marcas: List[str] = []
+    alturas = big_road["alturas"]
+    celulas = big_road["celulas"]
+
+    for coluna, linha, _resultado in big_road["colocacoes"]:
+        if linha == 0:
+            coluna_a = coluna - 1
+            coluna_b = coluna - distancia - 1
+
+            if coluna_b < 0 or coluna_a not in alturas or coluna_b not in alturas:
+                continue
+
+            marcas.append(
+                "R" if alturas[coluna_a] == alturas[coluna_b] else "B"
+            )
+
+        else:
+            coluna_referencia = coluna - distancia
+            if coluna_referencia < 0:
+                continue
+
+            presente_linha = (coluna_referencia, linha) in celulas
+            presente_acima = (coluna_referencia, linha - 1) in celulas
+
+            marcas.append(
+                "R" if presente_linha == presente_acima else "B"
+            )
+
+    return marcas
+
+
+def resumo_estrada(marcas: List[str]) -> str:
+    if len(marcas) < 4:
+        return "dados insuficientes"
+
+    recentes = marcas[-8:]
+    proporcao = max(recentes.count("R"), recentes.count("B")) / len(recentes)
+    dominante = (
+        "regular"
+        if recentes.count("R") > recentes.count("B")
+        else "quebrada"
     )
 
-    if alternancias >= 6:
+    if proporcao < 0.60:
+        return "mista"
+    return dominante
+
+
+def analisar_estrutura_estradas(seq: List[str]) -> Dict[str, str]:
+    # Limita o custo e deixa explicito que a leitura e uma janela movel.
+    road = construir_big_road(seq[-120:])
+    big_eye = construir_estrada_derivada(road, 1)
+    small = construir_estrada_derivada(road, 2)
+    cockroach = construir_estrada_derivada(road, 3)
+
+    return {
+        "Big Eye Boy": resumo_estrada(big_eye),
+        "Small Road": resumo_estrada(small),
+        "Cockroach Pig": resumo_estrada(cockroach),
+        "colunas_big_road": str(len(road["colunas"])),
+    }
+
+
+# ============================================================
+# MOTOR DE CENARIOS
+# ============================================================
+
+
+def taxa_alternancia(seq: List[str]) -> float:
+    if len(seq) < 2:
+        return 0.0
+
+    trocas = sum(
+        1 for i in range(1, len(seq))
+        if seq[i] != seq[i - 1]
+    )
+    return trocas / (len(seq) - 1)
+
+
+def construir_sequencias(seq: List[str]) -> List[Tuple[str, int]]:
+    if not seq:
+        return []
+
+    resultado: List[Tuple[str, int]] = []
+    lado = seq[0]
+    tamanho = 1
+
+    for item in seq[1:]:
+        if item == lado:
+            tamanho += 1
+        else:
+            resultado.append((lado, tamanho))
+            lado = item
+            tamanho = 1
+
+    resultado.append((lado, tamanho))
+    return resultado
+
+
+def contar_sequencia_atual(seq: List[str]) -> Tuple[Optional[str], int]:
+    if not seq:
         return None, 0
 
-    if alternancias >= 4:
-        score -= 1
+    lado = seq[-1]
+    tamanho = 0
 
-    if score < 3:
-        return None, score
+    for item in reversed(seq):
+        if item != lado:
+            break
+        tamanho += 1
 
-    return entrada, score
+    return lado, tamanho
+
+
+def analisar(h: List[str]) -> Tuple[Optional[str], float, Dict[str, Any]]:
+    """Classifica um unico regime e avalia o sinal proprio desse regime.
+
+    1) CONTINUIDADE/SURF: regime de baixa alternancia; segue a sequencia atual.
+    2) ALTERNANCIA: regime de alta alternancia; busca o lado oposto ao ultimo.
+    3) TRANSICAO/MISTO: sem entrada.
+
+    As estradas derivadas sao apenas contexto descritivo, nunca somadas como
+    tres confirmacoes independentes, pois derivam todas do Big Road.
+    """
+    detalhes: Dict[str, Any] = {}
+
+    if len(h) < MINIMO_HISTORICO:
+        detalhes["motivo"] = (
+            f"historico insuficiente ({len(h)}/{MINIMO_HISTORICO})"
+        )
+        return None, 0.0, detalhes
+
+    janela_curta = h[-JANELA_CURTA:]
+    janela_media = h[-JANELA_MEDIA:]
+    janela_anterior = h[
+        -(JANELA_MEDIA + JANELA_ANTERIOR):-JANELA_MEDIA
+    ]
+
+    alt_curta = taxa_alternancia(janela_curta)
+    alt_media = taxa_alternancia(janela_media)
+    alt_anterior = taxa_alternancia(janela_anterior)
+    mudanca = abs(alt_media - alt_anterior)
+
+    lado_atual, tamanho_atual = contar_sequencia_atual(h)
+    sequencias = construir_sequencias(
+        h[-(JANELA_MEDIA + JANELA_ANTERIOR):]
+    )
+
+    cobertura_sequencias = (
+        sum(
+            tamanho
+            for _lado, tamanho in sequencias
+            if tamanho >= 2
+        )
+        / min(len(h), JANELA_MEDIA + JANELA_ANTERIOR)
+    )
+
+    alternancia_local = taxa_alternancia(h[-7:]) if len(h) >= 7 else 0.0
+
+    detalhes.update({
+        "alternancia_curta": round(alt_curta, 3),
+        "alternancia_media": round(alt_media, 3),
+        "alternancia_anterior": round(alt_anterior, 3),
+        "mudanca_regime": round(mudanca, 3),
+        "sequencia_atual": tamanho_atual,
+        "lado_atual": lado_atual,
+        "cobertura_sequencias": round(cobertura_sequencias, 3),
+        "alternancia_local": round(alternancia_local, 3),
+    })
+
+    # A leitura de transicao tem prioridade: nao misturamos regimes distintos.
+    if mudanca >= LIMITE_MUDANCA_REGIME:
+        detalhes["regime"] = "TRANSICAO"
+        detalhes["motivo"] = (
+            "comportamento recente mudou em relacao ao bloco anterior"
+        )
+        return None, 0.0, detalhes
+
+    # Cenario 1 - alternancia sustentada nos tres recortes temporais.
+    regime_alternancia = (
+        alt_curta >= LIMITE_ALTERNANCIA_CURTA
+        and alt_media >= LIMITE_ALTERNANCIA_MEDIA
+        and alt_anterior >= LIMITE_ALTERNANCIA_ANTERIOR
+    )
+
+    if regime_alternancia:
+        detalhes["regime"] = "ALTERNANCIA"
+
+        if tamanho_atual > 2:
+            detalhes["motivo"] = (
+                "alternancia perdeu a sequencia curta atual"
+            )
+            return None, 0.0, detalhes
+
+        if alternancia_local < MINIMO_TROCAS_ALTERNANCIA_LOCAL:
+            detalhes["motivo"] = (
+                "alternancia local ainda nao confirmou o ritmo"
+            )
+            return None, 0.0, detalhes
+
+        entrada = "P" if h[-1] == "B" else "B"
+
+        # Score de clareza: intensidade do regime, estabilidade entre blocos
+        # e confirmacao local. Nao e probabilidade de acerto.
+        forca_curta = min(
+            1.0,
+            max(
+                0.0,
+                (alt_curta - LIMITE_ALTERNANCIA_CURTA) / 0.22
+            )
+        )
+
+        forca_media = min(
+            1.0,
+            max(
+                0.0,
+                (alt_media - LIMITE_ALTERNANCIA_MEDIA) / 0.25
+            )
+        )
+
+        estabilidade = max(
+            0.0,
+            1.0 - mudanca / LIMITE_MUDANCA_REGIME
+        )
+
+        score = (
+            6.0
+            + 1.0 * forca_curta
+            + 0.9 * forca_media
+            + 0.7 * estabilidade
+        )
+
+        if alternancia_local >= 0.83:
+            score += 0.3
+
+        detalhes["motivo"] = (
+            "ritmo alternado sustentado em curto e medio prazo"
+        )
+        detalhes["cenario"] = "ALTERNANCIA"
+        detalhes["score"] = round(min(9.0, score), 1)
+
+        return entrada, round(min(9.0, score), 1), detalhes
+
+    # Cenario 2 - continuidade/SURF: baixa alternancia e sequencias recorrentes.
+    regime_continuidade = (
+        alt_curta <= LIMITE_CONTINUIDADE_CURTA
+        and alt_media <= LIMITE_CONTINUIDADE_MEDIA
+        and alt_anterior <= LIMITE_CONTINUIDADE_ANTERIOR
+        and cobertura_sequencias >= MINIMO_COBERTURA_SEQUENCIAS
+    )
+
+    if regime_continuidade:
+        detalhes["regime"] = "CONTINUIDADE/SURF"
+
+        if tamanho_atual < SEQUENCIA_SURF_MINIMA:
+            detalhes["motivo"] = (
+                "regime favorece sequencias, mas ainda nao existe sequencia atual"
+            )
+            return None, 0.0, detalhes
+
+        if tamanho_atual > SEQUENCIA_SURF_MAXIMA:
+            detalhes["motivo"] = (
+                "sequencia atual muito estendida; evitar entrada tardia"
+            )
+            return None, 0.0, detalhes
+
+        entrada = lado_atual
+
+        forca_curta = min(
+            1.0,
+            max(
+                0.0,
+                (LIMITE_CONTINUIDADE_CURTA - alt_curta) / 0.30
+            )
+        )
+
+        forca_media = min(
+            1.0,
+            max(
+                0.0,
+                (LIMITE_CONTINUIDADE_MEDIA - alt_media) / 0.30
+            )
+        )
+
+        estabilidade = max(
+            0.0,
+            1.0 - mudanca / LIMITE_MUDANCA_REGIME
+        )
+
+        apoio_sequencias = min(
+            1.0,
+            max(
+                0.0,
+                (cobertura_sequencias - 0.45) / 0.35
+            )
+        )
+
+        score = (
+            6.0
+            + 0.9 * forca_curta
+            + 0.8 * forca_media
+            + 0.6 * estabilidade
+            + 0.5 * apoio_sequencias
+        )
+
+        if tamanho_atual == 3:
+            score += 0.2
+
+        detalhes["motivo"] = (
+            "sequencias recorrentes e estabilidade de continuidade"
+        )
+        detalhes["cenario"] = "CONTINUIDADE/SURF"
+        detalhes["score"] = round(min(9.0, score), 1)
+
+        return entrada, round(min(9.0, score), 1), detalhes
+
+    detalhes["regime"] = "MISTO"
+    detalhes["motivo"] = (
+        "nao ha um regime suficientemente estavel"
+    )
+    return None, 0.0, detalhes
 
 
 # ============================================================
-# NOTIFICACOES
+# ENTRADAS E ESTATISTICAS
 # ============================================================
 
-def enviar_entrada(entrada, score):
-    nome = "BANKER" if entrada == "B" else "PLAYER"
+
+def nome_lado(lado: str) -> str:
+    return "BANKER" if lado == "B" else "PLAYER"
+
+
+def enviar_entrada(
+    entrada: str,
+    score: float,
+    detalhes: Dict[str, Any]
+) -> None:
+    cenario = detalhes.get("cenario", "LEITURA ESTRUTURAL")
 
     enviar(
         "🚨 ENTRADA\n\n"
-        f"🎯 {nome}\n"
-        f"📊 Score: {score}/10"
+        f"🎯 {nome_lado(entrada)}\n"
+        f"🧭 Cenario: {cenario}\n"
+        f"📊 Score de leitura: {score:.1f}/10\n"
+        "⚠️ Score nao representa probabilidade de acerto."
     )
 
 
-# ============================================================
-# ESTATISTICAS
-# ============================================================
-
-def atualizar_stats(win, reds_perdidos=0):
+def atualizar_stats(win: bool, reds_perdidos: int = 0) -> None:
     global wins, losses, total, reds
-    global wins_hora, losses_hora, total_hora, reds_hora
 
     total += 1
-    total_hora += 1
 
     if win:
         wins += 1
-        wins_hora += 1
-
     else:
         losses += 1
-        losses_hora += 1
-
         reds += reds_perdidos
-        reds_hora += reds_perdidos
 
 
-# ============================================================
-# RESULTADOS DAS OPERACOES
-# ============================================================
+def finalizar_loss(quantidade_reds: int) -> None:
+    global entrada_ativa, gale, score_entrada
 
-def finalizar_win():
+    atualizar_stats(False, quantidade_reds)
+    enviar("❌ LOSS")
+
+    entrada_ativa = None
+    gale = 0
+    score_entrada = 0.0
+    salvar_estado()
+
+
+def finalizar_win() -> None:
     global entrada_ativa, gale, score_entrada
 
     atualizar_stats(True)
@@ -404,111 +860,78 @@ def finalizar_win():
 
     entrada_ativa = None
     gale = 0
-    score_entrada = 0
-
+    score_entrada = 0.0
     salvar_estado()
 
 
-def finalizar_loss(quantidade_reds):
-    global entrada_ativa, gale, score_entrada
-
-    atualizar_stats(False, quantidade_reds)
-
-    enviar("❌ LOSS")
-
-    entrada_ativa = None
-    gale = 0
-    score_entrada = 0
-
-    salvar_estado()
-
-
-# ============================================================
-# RELATORIO HORARIO
-# ============================================================
-
-def enviar_relatorio():
-    global wins_hora, losses_hora, total_hora
-    global reds_hora, empates_hora
-
-    mensagem = (
-        "🕐 RELATÓRIO DA ÚLTIMA HORA\n\n"
-        f"🏆 Wins: {wins_hora}\n"
-        f"❌ Losses: {losses_hora}\n"
-        f"🔴 Reds: {reds_hora}\n"
-        f"⚖️ Empates: {empates_hora}\n"
-        f"📋 Operações: {total_hora}\n"
-        f"📈 Winrate: {placar_hora():.2f}%\n\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📊 PLACAR GERAL\n\n"
+def enviar_relatorio() -> None:
+    enviar(
+        "📊 RELATORIO\n\n"
         f"🏆 Wins: {wins}\n"
         f"❌ Losses: {losses}\n"
-        f"🔴 Reds: {reds}\n"
-        f"📈 Winrate: {placar():.2f}%"
+        f"🔴 Reds acumulados: {reds}\n"
+        f"⚖️ Empates observados: {empates}\n\n"
+        f"📈 Aproveitamento ponderado: {placar_ponderado():.2f}%\n"
+        f"🎯 Winrate das operacoes: {winrate_operacoes():.2f}%\n"
+        f"📋 Operacoes concluidas: {total}\n"
     )
 
-    if enviar(mensagem):
-        wins_hora = 0
-        losses_hora = 0
-        total_hora = 0
-        reds_hora = 0
-        empates_hora = 0
-
-        salvar_estado()
-
 
 # ============================================================
-# PROCESSAMENTO
+# PROCESSAMENTO DE CADA NOVO RESULTADO
 # ============================================================
 
-def processar_resultado(resultado):
-    global entrada_ativa, gale, score_entrada
-    global empates, empates_hora
+
+def processar_resultado(resultado: str) -> None:
+    global entrada_ativa, gale, score_entrada, empates
 
     if resultado == "T":
         empates += 1
-        empates_hora += 1
 
         if entrada_ativa is not None:
-            enviar("⚖️ TIE - entrada mantida. Gale nao consumido.")
+            enviar("⚖️ TIE - operacao mantida; Gale nao consumido.")
 
         salvar_estado()
         return
 
     historico.append(resultado)
 
-    if len(historico) > 250:
-        del historico[:-250]
-
-    tinha_entrada = entrada_ativa is not None
+    if len(historico) > MAX_HISTORICO:
+        del historico[:-MAX_HISTORICO]
 
     pode_nova_entrada = True
 
-    if tinha_entrada:
+    # Primeiro, resolve uma operacao que ja estava aberta.
+    if entrada_ativa is not None:
 
         if resultado == entrada_ativa:
             finalizar_win()
 
         elif gale == 0:
+            nova_entrada, novo_score, detalhes = analisar(historico)
 
-            nova_entrada, novo_score = analisar(historico)
+            print(
+                "REANALISE GALE 1:",
+                nova_entrada,
+                novo_score,
+                detalhes.get("regime"),
+                detalhes.get("motivo"),
+            )
 
+            # Gale condicionado: mesmo lado, score maior e acima do minimo.
             if (
                 MAX_GALE >= 1
                 and nova_entrada == entrada_ativa
+                and novo_score >= SCORE_MINIMO
                 and novo_score > score_entrada
-                and novo_score >= 3
             ):
-
                 gale = 1
 
-                nome = "BANKER" if entrada_ativa == "B" else "PLAYER"
-
                 enviar(
-                    "⚠️ GALE 1 LIBERADO\n\n"
-                    f"🎯 {nome}\n"
-                    f"📊 Novo score: {novo_score}\n"
-                    f"📈 Score anterior: {score_entrada}"
+                    "⚠️ GALE 1 LIBERADO\n"
+                    f"🎯 {nome_lado(entrada_ativa)}\n"
+                    f"📊 Releitura: {novo_score:.1f}/10 "
+                    f"(anterior: {score_entrada:.1f})"
                 )
 
             else:
@@ -519,90 +942,192 @@ def processar_resultado(resultado):
             finalizar_loss(3)
             pode_nova_entrada = False
 
+    # Depois de resolver a operacao anterior, avalia uma nova entrada.
+    # Um loss encerrado bloqueia nova entrada no mesmo resultado.
     if entrada_ativa is None and pode_nova_entrada and rodando:
 
-        entrada, score = analisar(historico)
+        entrada, score, detalhes = analisar(historico)
 
-        if entrada is not None and score >= 3:
+        estrutura = analisar_estrutura_estradas(historico)
+
+        print("--------------------------------------------")
+        print("BOT BACCARAT - ANALISE")
+        print("Historico:", len(historico))
+        print("Regime:", detalhes.get("regime", "-"))
+        print("Motivo:", detalhes.get("motivo", "-"))
+        print(
+            "Alternancia curta/media/anterior:",
+            detalhes.get("alternancia_curta"),
+            detalhes.get("alternancia_media"),
+            detalhes.get("alternancia_anterior"),
+        )
+        print("Sequencia atual:", detalhes.get("sequencia_atual"))
+        print("Estradas (janela movel):", estrutura)
+        print("Entrada:", entrada, "Score:", score)
+        print("--------------------------------------------")
+
+        if entrada is not None and score >= SCORE_MINIMO:
             entrada_ativa = entrada
-            score_entrada = score
             gale = 0
-
-            enviar_entrada(entrada, score)
+            score_entrada = score
+            enviar_entrada(entrada, score, detalhes)
 
     salvar_estado()
 
 
 # ============================================================
-# INICIALIZACAO
+# INICIALIZACAO E LOOP PRINCIPAL
 # ============================================================
 
-carregar_estado()
 
-enviar(
-    "🚀 BOT BACCARAT INICIADO\n\n"
-    "✅ Estratégia antiga restaurada\n"
-    "✅ Gale 1 condicionado\n"
-    "✅ TIE sem consumir Gale\n"
-    "✅ Relatórios horários separados\n"
-    "✅ Histórico e estatísticas salvos"
-)
+def iniciar() -> None:
+    global ultimo_game, ultimo_update, aviso_sincronizacao
+    global shoe_id, historico, entrada_ativa, gale, score_entrada
+    global ultimo_relatorio, aviso_sem_shoe_id
 
-# ============================================================
-# LOOP PRINCIPAL
-# ============================================================
+    enviar(
+        "🚀 BOT BACCARAT INICIADO\n\n"
+        "✅ Leitura por regimes: CONTINUIDADE/SURF e ALTERNANCIA\n"
+        "✅ Cenarios conflitantes ou mistos ficam sem entrada\n"
+        "✅ Estradas derivadas usadas apenas como contexto\n"
+        "✅ Gale 1 condicionado a mesma direcao e score maior\n\n"
+        "ℹ️ Score e indicador heuristico, nao probabilidade."
+    )
 
-while True:
+    print("Bot Baccarat iniciado.")
+    print("Historico carregado:", len(historico))
+    print("Ultimo game salvo:", ultimo_game)
+    print("Shoe ID salvo:", shoe_id)
 
-    verificar_comandos()
+    while True:
+        ciclo_inicio = time.time()
 
-    agora = time.time()
+        verificar_comandos()
 
-    if agora - ultimo_update > TEMPO_LIMITE:
+        agora = time.time()
 
-        if not ja_resetou:
+        if (
+            agora - ultimo_update > TEMPO_LIMITE_AVISO
+            and not aviso_sincronizacao
+        ):
             enviar(
-                "⚠️ SEM SINCRONIZACAO\n"
-                "A API nao apresentou novo resultado dentro do limite."
+                "⚠️ Sem novo resultado ha mais de "
+                f"{TEMPO_LIMITE_AVISO} segundos. "
+                "Verificando sincronizacao."
+            )
+            aviso_sincronizacao = True
+
+        game_id, resultado, shoe_atual = pegar_dados()
+
+        if (
+            game_id is not None
+            and resultado is not None
+            and game_id != ultimo_game
+        ):
+            momento_resultado = time.time()
+            intervalo_sem_resultado = momento_resultado - ultimo_update
+
+            # O endpoint /latest nao oferece backfill garantido. Se houve uma
+            # lacuna longa, nao fingimos que a sequencia permaneceu completa.
+            if (
+                ultimo_game is not None
+                and historico
+                and intervalo_sem_resultado > GAP_MAXIMO_CONTEXTO
+            ):
+                historico = []
+
+                if entrada_ativa is not None:
+                    enviar(
+                        "⚠️ Sincronizacao perdida por muito tempo. "
+                        "Operacao anterior cancelada sem contabilizar win/loss."
+                    )
+                    entrada_ativa = None
+                    gale = 0
+                    score_entrada = 0.0
+
+                enviar(
+                    "🔄 Historico reiniciado: a API fornece apenas o "
+                    "resultado mais recente e pode ter havido rodadas perdidas."
+                )
+
+            # Se a API fornecer um identificador de shoe, reinicia a leitura
+            # ao detectar a troca. Se nao fornecer, mantem janela movel.
+            shoe_mudou = (
+                shoe_atual is not None
+                and shoe_id is not None
+                and shoe_atual != shoe_id
             )
 
-            # Nao apaga a operacao nem inventa resultado.
-            entrada_ativa = None
-            gale = 0
-            score_entrada = 0
+            if shoe_atual is not None and shoe_id is None:
+                # A partir deste momento, a API passou a fornecer um ID.
+                shoe_id = shoe_atual
+                historico = []
 
-            ja_resetou = True
-            salvar_estado()
+                if entrada_ativa is not None:
+                    enviar(
+                        "⚠️ Shoe identificado durante operacao aberta. "
+                        "Operacao anterior cancelada sem contabilizar resultado."
+                    )
+                    entrada_ativa = None
+                    gale = 0
+                    score_entrada = 0.0
+
+                enviar(
+                    "🆔 Identificador de shoe detectado. "
+                    "Historico reiniciado para acompanhar o shoe atual."
+                )
+
+            elif shoe_mudou:
+                shoe_id = shoe_atual
+                historico = []
+
+                if entrada_ativa is not None:
+                    enviar(
+                        "⚠️ Novo shoe detectado. "
+                        "Operacao anterior cancelada sem contabilizar resultado."
+                    )
+                    entrada_ativa = None
+                    gale = 0
+                    score_entrada = 0.0
+
+                enviar("🆕 NOVO SHOE DETECTADO - leitura reiniciada.")
+
+            elif shoe_atual is None and not aviso_sem_shoe_id:
+                aviso_sem_shoe_id = True
+                print(
+                    "AVISO: a resposta da API nao apresentou shoe_id reconhecivel. "
+                    "O motor usara janela movel de resultados, "
+                    "nao o shoe oficial completo."
+                )
+
+            ultimo_game = game_id
+            ultimo_update = momento_resultado
+            aviso_sincronizacao = False
+
+            print(
+                "NOVO RESULTADO:",
+                resultado,
+                "GAME:",
+                game_id,
+                "SHOE:",
+                shoe_atual,
+            )
+
+            processar_resultado(resultado)
+
+        # Relatorio horario.
+        agora = time.time()
 
         if agora - ultimo_relatorio >= INTERVALO_RELATORIO:
             enviar_relatorio()
             ultimo_relatorio = agora
             salvar_estado()
 
-        time.sleep(1)
-        continue
-
-    game_id, resultado = pegar_dados()
-
-    if game_id is None or resultado is None:
-        time.sleep(1)
-        continue
-
-    if game_id == ultimo_game:
-        time.sleep(1)
-        continue
-
-    ultimo_game = game_id
-    ultimo_update = time.time()
-    ja_resetou = False
-
-    print("RESULTADO:", resultado)
-
-    processar_resultado(resultado)
-
-    if time.time() - ultimo_relatorio >= INTERVALO_RELATORIO:
-        enviar_relatorio()
-        ultimo_relatorio = time.time()
         salvar_estado()
 
-    time.sleep(1)
+        duracao = time.time() - ciclo_inicio
+        time.sleep(max(0.1, INTERVALO_POLL - duracao))
+
+
+if __name__ == "__main__":
+    iniciar()
