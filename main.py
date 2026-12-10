@@ -1,9 +1,11 @@
+
 import os
 import json
 import time
 import logging
 from pathlib import Path
 from collections import Counter
+from datetime import datetime, timezone
 
 import requests
 
@@ -17,14 +19,12 @@ URL = "https://api-cs.casino.org/svc-evolution-game-events/api/speedbaccarata/la
 INTERVALO_POLL = 2
 INTERVALO_RELATORIO = 3600
 TEMPO_AVISO_SEM_RESULTADO = 180
+TEMPO_TROCA_SHOE = 50
 ARQUIVO_ESTADO = Path(os.getenv("STATE_FILE", "estado_bot_baccarat.json"))
 MAX_HISTORICO = 500
 MINIMO_HISTORICO = 12
 SCORE_MINIMO = 7
 MAX_GALE = 1
-
-# O endpoint fornece somente a rodada mais recente e nao informa shoe_id.
-# Por isso, use /novo_sapato quando comecar um shoe novo.
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +39,7 @@ sessao = requests.Session()
 estado = {
     "historico": [],
     "ultimo_game": None,
+    "ultimo_inicio": None,
     "entrada_ativa": None,
     "gale": 0,
     "score_entrada": 0,
@@ -80,6 +81,21 @@ def carregar_estado():
         log.info("Estado carregado: %s resultados no historico", len(estado["historico"]))
     except Exception as exc:
         log.exception("Arquivo de estado invalido; iniciando estado novo: %s", exc)
+
+
+def converter_inicio(valor):
+    if not valor:
+        return None
+    try:
+        texto = str(valor).strip()
+        if texto.endswith("Z"):
+            texto = texto[:-1] + "+00:00"
+        data = datetime.fromisoformat(texto)
+        if data.tzinfo is None:
+            data = data.replace(tzinfo=timezone.utc)
+        return data
+    except (ValueError, TypeError):
+        return None
 
 
 # ============================================================
@@ -486,10 +502,38 @@ def processar_rodada(rodada):
     if rid == estado["ultimo_game"]:
         return
 
+    inicio_atual = rodada.get("inicio")
+    data_atual = converter_inicio(inicio_atual)
+    data_anterior = converter_inicio(estado.get("ultimo_inicio"))
+
+    if data_atual and data_anterior:
+        pausa = (data_atual - data_anterior).total_seconds()
+
+        if pausa > TEMPO_TROCA_SHOE:
+            if estado["entrada_ativa"] is not None:
+                enviar(
+                    "⚠️ OPERACAO ANULADA: novo shoe detectado. "
+                    "A entrada anterior foi cancelada sem contabilizar WIN, LOSS ou RED."
+                )
+                estado["entrada_ativa"] = None
+                estado["gale"] = 0
+                estado["score_entrada"] = 0
+
+            estado["historico"] = []
+            enviar("🆕 Novo shoe detectado automaticamente (pausa de mesa). Aguardando 12 rodadas limpas...")
+            log.info("NOVO SHOE DETECTADO | pausa de %.1f segundos", pausa)
+
+    elif inicio_atual and estado.get("ultimo_inicio"):
+        log.warning(
+            "Nao foi possivel comparar startedAt para detectar troca de shoe: anterior=%s atual=%s",
+            estado.get("ultimo_inicio"), inicio_atual
+        )
+
+    estado["ultimo_inicio"] = inicio_atual
     estado["ultimo_game"] = rid
     estado["ultimo_update"] = time.time()
     estado["aviso_sincronizacao"] = False
-    log.info("NOVA RODADA %s | %s | %s", rid, resultado, rodada.get("inicio"))
+    log.info("NOVA RODADA %s | %s | %s", rid, resultado, inicio_atual)
 
     if resultado == "T":
         if estado["entrada_ativa"] is not None:
